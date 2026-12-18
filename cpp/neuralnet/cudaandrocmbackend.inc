@@ -3158,6 +3158,8 @@ struct TransformerAttentionBlock {
   std::unique_ptr<MatMulLayer> kProj;
   std::unique_ptr<MatMulLayer> vProj;
 
+  OwnedDeviceBuf graphBias;
+
   // Fixed RoPE: precomputed cos/sin tables on device (NULL for learnable RoPE).
   // Learnable RoPE: per-head frequencies on device (ropeFreqsBuf, FP32), cos/sin recomputed in-kernel.
   OwnedDeviceBuf ropeCosTable;
@@ -3172,6 +3174,9 @@ struct TransformerAttentionBlock {
   int ropeEpilogueHeadStride;
 
   static bool shouldCombineQKV(CudaHandles* cudaHandles, const TransformerAttentionDesc* desc, bool useFP16) {
+    // Per-head graph bias uses the plain attention kernel with separate Q, K and V.
+    if(desc->graphAttention)
+      return false;
 #if defined(DEBUG_INTERMEDIATE_VALUES)
     // The intermediate-value debug prints assume packed per-tensor layouts, so keep them
     // meaningful by never using the interleaved combined layout in debug-print builds.
@@ -3307,10 +3312,10 @@ struct TransformerAttentionBlock {
           cudaHandles, rocmDot2PreferredForShape(cudaHandles, numHeads, numKVHeads, qHeadDim, vHeadDim));
       const string noKernelReason = !useFP16 ? " in FP32" : " without CK fused attention, which is unavailable or disabled";
 #endif
-      if(!kernelHandlesShape && !libraryMayHandleShape && !customCudaFlashAttentionSupportsShape(qHeadDim, vHeadDim))
+      if((desc->graphAttention || (!kernelHandlesShape && !libraryMayHandleShape)) && !customCudaFlashAttentionSupportsShape(qHeadDim, vHeadDim))
         throw StringError(
           name + ": " KATAGO_GPU_BACKEND_NAME " backend has no attention kernel for query and value head dims " +
-          Global::intToString(qHeadDim) + " and " + Global::intToString(vHeadDim) + noKernelReason);
+          Global::intToString(qHeadDim) + " and " + Global::intToString(vHeadDim) + (desc->graphAttention ? " with graph bias" : noKernelReason));
     }
     if(useCombinedQKV) {
 #ifdef KATAGO_GPU_CUDA
@@ -3373,6 +3378,11 @@ struct TransformerAttentionBlock {
       qProj = std::make_unique<MatMulLayer>(cudaHandles, &desc->qProj, useFP16);
       kProj = std::make_unique<MatMulLayer>(cudaHandles, &desc->kProj, useFP16);
       vProj = std::make_unique<MatMulLayer>(cudaHandles, &desc->vProj, useFP16);
+    }
+    if(desc->graphAttention) {
+      auto bias = desc->computeDenseGraphBias(nnXLen, nnYLen);
+      if(!bias.empty())
+        CudaUtils::mallocAndCopyToDevice(name + ":graphBias",bias,graphBias.buf,false);
     }
     if(useRope) {
       ropeNumPairs = qHeadDim / 2;
@@ -3483,9 +3493,9 @@ struct TransformerAttentionBlock {
     // can apply RoPE on the way, replacing Step 3's separate RoPE launch. That only happens when
     // nothing else will consume Q/K first, i.e. when the CK fused path will not be attempted.
     const bool dot2SupportsShape = rocmDot2AttentionSupportsShape(numHeads, numKVHeads, qHeadDim, vHeadDim);
-    const bool useDot2Attention = usingFP16 && cudaHandles->dot2AttentionEnabled && dot2SupportsShape;
+    const bool useDot2Attention = graphBias.buf == nullptr && usingFP16 && cudaHandles->dot2AttentionEnabled && dot2SupportsShape;
     const bool dot2PreferredForShape = rocmDot2PreferredForShape(cudaHandles, numHeads, numKVHeads, qHeadDim, vHeadDim);
-    const bool ckWillBeTried = usingFP16 && rocmCkFmhaWillBeTried(cudaHandles, dot2PreferredForShape);
+    const bool ckWillBeTried = graphBias.buf == nullptr && usingFP16 && rocmCkFmhaWillBeTried(cudaHandles, dot2PreferredForShape);
     const bool fuseRopeIntoDot2Prep = useRope && useDot2Attention && !ckWillBeTried;
     // The combined layout is chosen at construction only for dot2 attention as the sole consumer.
     testAssert(!useCombinedQKV || (useDot2Attention && !ckWillBeTried));
@@ -3720,7 +3730,7 @@ struct TransformerAttentionBlock {
     bool usedSDPA = false;
     // The mma kernel consumes the raw per-position mask directly, so unlike cudnn SDPA the
     // masked path needs no materialized [B,S,S] attention bias at all.
-    if(usingFP16 && cudaHandles->mmaAttentionEnabled) {
+    if(graphBias.buf == nullptr && usingFP16 && cudaHandles->mmaAttentionEnabled) {
       usedSDPA = customCudaFlashAttentionMma(
         (const half*)qPtr, (const half*)kPtr, (const half*)vPtr, (const half*)maskBuf, (half*)attnOutBuf.buf,
         batchSize, seqLen, numHeads, numKVHeads, qHeadDim, vHeadDim,
@@ -3764,7 +3774,7 @@ struct TransformerAttentionBlock {
         cudaHandles->logger->write(
           "Cuda backend: cudaDisableGraphSDPA is set, using the custom attention kernel instead of the cudnn graph SDPA path that would otherwise have been used");
     }
-    if(!usedSDPA && usingFP16 && sdpaCache != NULL && !cudaHandles->cudaDisableGraphSDPA) {
+    if(graphBias.buf == nullptr && !usedSDPA && usingFP16 && sdpaCache != NULL && !cudaHandles->cudaDisableGraphSDPA) {
       bool hasMask = (maskBuf != NULL);
       SDPAGraphKey sdpaKey = {numHeads, numKVHeads, qHeadDim, vHeadDim, seqLen, batchSize, hasMask, usingFP16};
       auto plan = sdpaCache->getOrBuildPlan(cudaHandles->cudnn, sdpaKey, cudaHandles->logger);
@@ -3978,13 +3988,13 @@ struct TransformerAttentionBlock {
         customCudaFlashAttention(
           (const float*)qPtr, (const float*)kPtr, (const float*)vPtr,
           (const float*)maskBuf, (float*)attnOutBuf.buf,
-          batchSize, seqLen, numHeads, numKVHeads, qHeadDim, vHeadDim,cudaHandles->stream);
+          batchSize, seqLen, numHeads, numKVHeads, qHeadDim, vHeadDim,(const float*)graphBias.buf,cudaHandles->stream);
       }
       else {
         customCudaFlashAttention(
           (const half*)qPtr, (const half*)kPtr, (const half*)vPtr,
           (const half*)maskBuf, (half*)attnOutBuf.buf,
-          batchSize, seqLen, numHeads, numKVHeads, qHeadDim, vHeadDim,cudaHandles->stream);
+          batchSize, seqLen, numHeads, numKVHeads, qHeadDim, vHeadDim,(const float*)graphBias.buf,cudaHandles->stream);
       }
       CUDA_ERR(name.c_str(), cudaPeekAtLastError());
     }

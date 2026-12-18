@@ -1,0 +1,12 @@
+// Metal sources are embedded so the inference library is self-contained.
+enum PackedMetalShaders {
+    static let trunk = #"""
+@packed_metal_trunk@
+"""#
+    static let stem = #"""
+@packed_metal_stem@
+"""#
+    static let cnn = #"""
+@packed_metal_cnn@
+"""#
+}

@@ -24,6 +24,10 @@ public class MetalComputeContext {
     public let nnXLen: Int32
     public let nnYLen: Int32
     public let useFP16: Bool
+#if KATAGOMO_NATIVE
+    public var packY = false
+    public var packYavalath = false
+#endif
 
     init(nnXLen: Int32, nnYLen: Int32, useFP16: Bool) {
         self.nnXLen = nnXLen
@@ -468,14 +472,22 @@ public class MPSGraphModelHandle {
     let policyHead: PolicyHead
     let valueHead: ValueHead
     let targetTensors: [MPSGraphTensor]
+    let spatialPolicy: MPSGraphTensor
+    // One bucket of feeds per handle; apply waits for completion before reuse.
+    private var cachedInputBatchSize = 0
+    private var cachedInputArrays: (spatial: MPSNDArray, global: MPSNDArray,
+                                    meta: MPSNDArray, mask: MPSNDArray)?
+    private var cachedFeeds: [MPSGraphTensor: MPSGraphTensorData] = [:]
     let executionDescriptor: MPSGraphExecutionDescriptor
 
-    public init?(
+    init?(
         modelDesc: SWModelDesc,
         nnXLen: Int32,
         nnYLen: Int32,
         optimizeIdentityMask: Bool = false,
-        useFP16: Bool = false
+        useFP16: Bool = false,
+        packY: Bool = false,
+        packYavalath: Bool = false
     ) {
         guard let device = MTLCreateSystemDefaultDevice() else {
             printError("Metal backend: Failed to create Metal device")
@@ -558,6 +570,19 @@ public class MPSGraphModelHandle {
         // Unlike the CUDA and OpenCL backends, this does not apply applyScale8ToReduceActivations:
         // FP16 errors measured no worse than CUDA's on the deepest convolutional nets without it.
         let computeType: MPSDataType = useFP16 ? .float16 : .float32
+#if KATAGOMO_NATIVE
+        let sequence = BlockStack.boardSequence(
+            graph, mask: mask.tensor, blocks: modelDesc.trunk.blockDescriptors,
+            width: Int(nnXLen), height: Int(nnYLen), packY: packY, packYavalath: packYavalath)
+        let keepPacked = !optimizeIdentityMask &&
+            modelDesc.policyHead.p1Conv.isPointwise &&
+            modelDesc.policyHead.g1Conv.isPointwise &&
+            modelDesc.policyHead.p2Conv.isPointwise &&
+            modelDesc.valueHead.v1Conv.isPointwise
+#else
+        let sequence: (any PackedBoardSequence)? = nil
+        let keepPacked = false
+#endif
         trunk = Trunk(
             graph: graph,
             descriptor: modelDesc.trunk,
@@ -569,39 +594,44 @@ public class MPSGraphModelHandle {
             maskSumSqrtS14M01Tensor: maskSumSqrtS14M01.tensor,
             nnXLen: nnXLenNS,
             nnYLen: nnYLenNS,
-            optimizeIdentityMask: optimizeIdentityMask)
+            optimizeIdentityMask: optimizeIdentityMask,
+            sequence: sequence,
+            keepPacked: keepPacked)
         let trunkOutput = graph.castIfNeeded(trunk.resultTensor, to: .float32)
 
+        let headWidth = trunk.outputSequence.map { $0.points.count as NSNumber } ?? nnXLenNS
+        let headHeight: NSNumber = trunk.outputSequence == nil ? nnYLenNS : 1
+        let headMask = graph.castIfNeeded(trunk.resultMask, to: .float32)
         policyHead = PolicyHead(
             graph: graph,
             descriptor: modelDesc.policyHead,
             sourceTensor: trunkOutput,
-            maskTensor: mask.tensor,
+            maskTensor: headMask,
             maskSumTensor: maskSum.tensor,
             maskSumSqrtS14M01Tensor: maskSumSqrtS14M01.tensor,
-            nnXLen: nnXLenNS,
-            nnYLen: nnYLenNS,
-            optimizeIdentityMask: optimizeIdentityMask)
+            nnXLen: headWidth,
+            nnYLen: headHeight,
+            optimizeIdentityMask: optimizeIdentityMask,
+            includePaddingInMax: trunk.outputSequence != nil && headWidth.intValue < Int(nnXLen) * Int(nnYLen))
 
         valueHead = ValueHead(
             graph: graph,
             descriptor: modelDesc.valueHead,
             sourceTensor: trunkOutput,
-            maskTensor: mask.tensor,
+            maskTensor: headMask,
             maskSumTensor: maskSum.tensor,
             maskSumSqrtS14M01Tensor: maskSumSqrtS14M01.tensor,
             maskSumSqrtS14M01SquareS01Tensor: maskSumSqrtS14M01SquareS01.tensor,
-            nnXLen: nnXLenNS,
-            nnYLen: nnYLenNS,
+            nnXLen: headWidth,
+            nnYLen: headHeight,
             optimizeIdentityMask: optimizeIdentityMask)
 
-        targetTensors = [
-            policyHead.policyTensor,
-            policyHead.policyPassTensor,
-            valueHead.valueTensor,
-            valueHead.scoreValueTensor,
-            valueHead.ownershipTensor,
-        ]
+        spatialPolicy = trunk.outputSequence?.restore(graph, policyHead.policyTensor) ?? policyHead.policyTensor
+        var targets = [spatialPolicy, policyHead.policyPassTensor, valueHead.valueTensor, valueHead.scoreValueTensor]
+#if !KATAGOMO_NATIVE
+        targets.append(valueHead.ownershipTensor)
+#endif
+        targetTensors = targets
 
         // The default optimization level, level1, adds a placement pass that may move parts of an
         // FP16 graph to the Neural Engine. On some Macs that made the outputs much less accurate
@@ -626,13 +656,13 @@ public class MPSGraphModelHandle {
         scoreValue: UnsafeMutablePointer<Float32>,
         ownership: UnsafeMutablePointer<Float32>,
         batchSize: Int
-    ) {
+    ) -> Bool {
       // Drain the per-call MPS objects (command buffer, the MPSNDArray / MPSGraphTensorData input
       // feeds, and the encode result tensors) on every invocation. Without this pool they are
       // autoreleased onto the long-lived NN-eval server thread, which never exits during a
       // multi-game run (e.g. tunehuman), so they accumulate unboundedly — ~1 GB leaked per game.
       // Mirrors the per-inference autoreleasepool in the CoreML apply() above.
-      autoreleasepool {
+      return autoreleasepool {
         let channelAxis = InputShape.getChannelAxis()
         let numInputChannelsNS = input.shape[channelAxis]
         let numInputGlobalChannelsNS = inputGlobal.shape[channelAxis]
@@ -649,60 +679,66 @@ public class MPSGraphModelHandle {
         ]
 
         guard let mtlCommandBuffer = commandQueue.makeCommandBuffer() else {
-            fatalError("Metal backend: Failed to create command buffer")
+            printError("Metal backend: Failed to create command buffer")
+            return false
         }
         let commandBuffer = MPSCommandBuffer(commandBuffer: mtlCommandBuffer)
 
-        // Spatial input
-        let inputShape = InputShape.create(
-            batchSize: batchSize as NSNumber,
-            numChannels: numInputChannelsNS,
-            nnYLen: nnYLenNS,
-            nnXLen: nnXLenNS)
-        let inputDescriptor = MPSNDArrayDescriptor(dataType: input.tensor.dataType, shape: inputShape)
-        let inputArray = MPSNDArray(device: device, descriptor: inputDescriptor)
-        inputArray.writeBytes(inputPointer)
+        if cachedInputBatchSize != batchSize {
+            // Spatial input
+            let inputShape = InputShape.create(
+                batchSize: batchSize as NSNumber,
+                numChannels: numInputChannelsNS,
+                nnYLen: nnYLenNS,
+                nnXLen: nnXLenNS)
+            let inputDescriptor = MPSNDArrayDescriptor(dataType: input.tensor.dataType, shape: inputShape)
+            let inputArray = MPSNDArray(device: device, descriptor: inputDescriptor)
 
-        // Global input
-        let inputGlobalShape = InputShape.create(
-            batchSize: batchSize as NSNumber,
-            numChannels: numInputGlobalChannelsNS,
-            nnYLen: 1,
-            nnXLen: 1)
-        let inputGlobalDescriptor = MPSNDArrayDescriptor(dataType: inputGlobal.tensor.dataType, shape: inputGlobalShape)
-        let inputGlobalArray = MPSNDArray(device: device, descriptor: inputGlobalDescriptor)
-        inputGlobalArray.writeBytes(inputGlobalPointer)
+            // Global input
+            let inputGlobalShape = InputShape.create(
+                batchSize: batchSize as NSNumber,
+                numChannels: numInputGlobalChannelsNS,
+                nnYLen: 1,
+                nnXLen: 1)
+            let inputGlobalDescriptor = MPSNDArrayDescriptor(dataType: inputGlobal.tensor.dataType, shape: inputGlobalShape)
+            let inputGlobalArray = MPSNDArray(device: device, descriptor: inputGlobalDescriptor)
 
-        // Meta input
-        let inputMetaShape = InputShape.create(
-            batchSize: batchSize as NSNumber,
-            numChannels: numInputMetaChannelsNS,
-            nnYLen: 1,
-            nnXLen: 1)
-        let inputMetaDescriptor = MPSNDArrayDescriptor(dataType: inputMeta.tensor.dataType, shape: inputMetaShape)
-        let inputMetaArray = MPSNDArray(device: device, descriptor: inputMetaDescriptor)
-        inputMetaArray.writeBytes(inputMetaPointer)
+            // Meta input
+            let inputMetaShape = InputShape.create(
+                batchSize: batchSize as NSNumber,
+                numChannels: numInputMetaChannelsNS,
+                nnYLen: 1,
+                nnXLen: 1)
+            let inputMetaDescriptor = MPSNDArrayDescriptor(dataType: inputMeta.tensor.dataType, shape: inputMetaShape)
+            let inputMetaArray = MPSNDArray(device: device, descriptor: inputMetaDescriptor)
 
-        // Mask (extracted from first channel of spatial input)
-        let maskShape = InputShape.create(
-            batchSize: batchSize as NSNumber,
-            numChannels: 1,
-            nnYLen: nnYLenNS,
-            nnXLen: nnXLenNS)
-        let maskDescriptor = MPSNDArrayDescriptor(dataType: mask.tensor.dataType, shape: maskShape)
-        let maskArray = MPSNDArray(device: device, descriptor: maskDescriptor)
-        maskArray.writeBytes(inputPointer, strideBytes: &maskStrideArray)
+            // Mask (extracted from first channel of spatial input)
+            let maskShape = InputShape.create(
+                batchSize: batchSize as NSNumber,
+                numChannels: 1,
+                nnYLen: nnYLenNS,
+                nnXLen: nnXLenNS)
+            let maskDescriptor = MPSNDArrayDescriptor(dataType: mask.tensor.dataType, shape: maskShape)
+            let maskArray = MPSNDArray(device: device, descriptor: maskDescriptor)
 
-        let feeds = [
-            input.tensor: MPSGraphTensorData(inputArray),
-            inputGlobal.tensor: MPSGraphTensorData(inputGlobalArray),
-            inputMeta.tensor: MPSGraphTensorData(inputMetaArray),
-            mask.tensor: MPSGraphTensorData(maskArray),
-        ]
+            cachedInputArrays = (inputArray, inputGlobalArray, inputMetaArray, maskArray)
+            cachedInputBatchSize = batchSize
+            cachedFeeds = [
+                input.tensor: MPSGraphTensorData(inputArray),
+                inputGlobal.tensor: MPSGraphTensorData(inputGlobalArray),
+                inputMeta.tensor: MPSGraphTensorData(inputMetaArray),
+                mask.tensor: MPSGraphTensorData(maskArray),
+            ]
+        }
+        let arrays = cachedInputArrays!
+        arrays.spatial.writeBytes(inputPointer)
+        arrays.global.writeBytes(inputGlobalPointer)
+        arrays.meta.writeBytes(inputMetaPointer)
+        arrays.mask.writeBytes(inputPointer, strideBytes: &maskStrideArray)
 
         let fetch = graph.encode(
             to: commandBuffer,
-            feeds: feeds,
+            feeds: cachedFeeds,
             targetTensors: targetTensors,
             targetOperations: nil,
             executionDescriptor: executionDescriptor)
@@ -711,27 +747,35 @@ public class MPSGraphModelHandle {
         commandBuffer.waitUntilCompleted()
 
         if let error = commandBuffer.error {
-            fatalError("Metal backend: GPU error: \(error)")
+            printError("Metal backend: GPU error: \(error)")
+            return false
         }
 
-        // Copy results into output buffers. Fail loud if any expected output
-        // tensor is missing from the graph result: a silent skip would leave
-        // the caller's buffer uninitialized and search would consume garbage.
-        func readOrDie(_ tensor: MPSGraphTensor, _ dest: UnsafeMutableRawPointer, _ name: String) {
-            guard let result = fetch[tensor] else {
-                fatalError("Metal backend: MPSGraph fetch missing expected output tensor: \(name)")
-            }
-            result.mpsndarray().readBytes(dest)
+        // Only expose complete predictions to the engine.
+        guard let spatial = fetch[spatialPolicy],
+              let pass = fetch[policyHead.policyPassTensor],
+              let outcome = fetch[valueHead.valueTensor],
+              let score = fetch[valueHead.scoreValueTensor] else {
+            printError("Metal backend: incomplete MPSGraph output")
+            return false
         }
-        readOrDie(policyHead.policyTensor, policy, "policy")
-        readOrDie(policyHead.policyPassTensor, policyPass, "policyPass")
-        readOrDie(valueHead.valueTensor, value, "value")
-        readOrDie(valueHead.scoreValueTensor, scoreValue, "scoreValue")
-        readOrDie(valueHead.ownershipTensor, ownership, "ownership")
+#if !KATAGOMO_NATIVE
+        guard let owner = fetch[valueHead.ownershipTensor] else {
+            printError("Metal backend: missing ownership tensor")
+            return false
+        }
+        owner.mpsndarray().readBytes(ownership)
+#endif
+        spatial.mpsndarray().readBytes(policy)
+        pass.mpsndarray().readBytes(policyPass)
+        outcome.mpsndarray().readBytes(value)
+        score.mpsndarray().readBytes(scoreValue)
+        return true
       }
     }
 }
 
+#if !KATAGOMO_NATIVE
 /// Create a GPU-only compute handle using MPSGraph
 public func createMPSGraphOnlyHandle(
     modelDesc: SWModelDesc,
@@ -753,3 +797,4 @@ public func createMPSGraphOnlyHandle(
     printError("Metal backend \(serverThreadIdx): Initialized MPSGraph GPU-only mode")
     return mpsGraphHandle
 }
+#endif

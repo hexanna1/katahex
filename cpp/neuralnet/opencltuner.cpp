@@ -3196,6 +3196,12 @@ static void tuneTransformerAttention(
       clSetKernelArg(kernel, 6, sizeof(int), (void*)&numHeads);
       clSetKernelArg(kernel, 7, sizeof(int), (void*)&numKVHeads);
       clSetKernelArg(kernel, 8, sizeof(float), (void*)&scale);
+      cl_mem graphBias = nullptr;
+      int hasGraphBias = 0;
+      clSetKernelArg(kernel, 9, sizeof(cl_mem), &graphBias);
+      clSetKernelArg(kernel, 10, sizeof(int), &hasGraphBias);
+      int joinedQKV = 0;
+      clSetKernelArg(kernel, 11, sizeof(int), &joinedQKV);
 
       cl_event event;
       if(cfg.transformer.USE_TILED_ATTN) {

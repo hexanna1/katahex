@@ -807,6 +807,15 @@ struct Builder {
     return out;
   }
 
+  string addGraphBias(const string& scores, const TransformerAttentionDesc& att) {
+    const auto bias = att.computeDenseGraphBias(nnXLen, nnYLen);
+    if(bias.empty())
+      return scores;
+    int len = nnXLen * nnYLen;
+    string weights = addInitializer(att.name + "/graphbias", {1, att.numHeads, len, len}, bias.data(), bias.size());
+    return addNode("Add", {scores, weights}, uniq(att.name + "/biased"), att.name + "/biased");
+  }
+
   // Transformer self-attention block, NHWC-core: input/output both NHWC [N,H,W,C]. Entire block runs
   // channel-last; head ops use [N,heads,S,dim]. maskBiasName is the [N,1,1,S] additive softmax bias.
   string buildTransformerAttentionBlockNhwc(
@@ -841,6 +850,7 @@ struct Builder {
     string scores = addNode("MatMul", {qh, khT}, uniq(att.name + "/scores"), att.name + "/scores");
     string scaleName = addScalarInitializer(uniq(att.name + "/scale"), 1.0f / sqrtf((float)hd));
     string scoresScaled = addNode("Mul", {scores, scaleName}, uniq(att.name + "/scoresscaled"), att.name + "/scoresscaled");
+    scoresScaled = addGraphBias(scoresScaled, att);
     string scoresMasked = scoresScaled;
     if(!maskBiasName.empty())
       scoresMasked = addNode("Add", {scoresScaled, maskBiasName}, uniq(att.name + "/scoresmasked"), att.name + "/scoresmasked");
@@ -894,6 +904,7 @@ struct Builder {
     string scores = addNode("MatMul", {qT, kh}, uniq(att.name + "/scores"), att.name + "/scores");  // [N,heads,S,S]
     string scaleName = addScalarInitializer(uniq(att.name + "/scale"), 1.0f / sqrtf((float)hd));
     string scoresScaled = addNode("Mul", {scores, scaleName}, uniq(att.name + "/scoresscaled"), att.name + "/scoresscaled");
+    scoresScaled = addGraphBias(scoresScaled, att);
     string scoresMasked = scoresScaled;
     if(!maskBiasName.empty())
       scoresMasked = addNode("Add", {scoresScaled, maskBiasName}, uniq(att.name + "/scoresmasked"), att.name + "/scoresmasked");

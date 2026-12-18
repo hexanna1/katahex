@@ -164,6 +164,7 @@ struct Board
 
   //Functions------------------------------------
 
+  int playableArea() const { return x_size * y_size; }
   double sqrtBoardArea() const;
 
   //Gets the number of stones of the chain at loc. Precondition: location must be black or white.

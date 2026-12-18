@@ -8,6 +8,9 @@
 //------------------------
 
 
+#ifdef KATAHEX
+#include "../../games/search/searchupdatehelpers.inc"
+#else
 void Search::addLeafValue(
   SearchNode& node,
   double winLossValue,
@@ -134,7 +137,7 @@ double Search::computeWeightFromNNOutput(const NNOutput* nnOutput) const {
   double weight = searchParams.uncertaintyCoeff / (poweredUncertainty + baselineUncertainty);
   return weight;
 }
-
+#endif
 
 void Search::updateStatsAfterPlayout(SearchNode& node, SearchThread& thread, bool isRoot) {
   //The thread that grabs a 0 from this peforms the recomputation of stats.
@@ -161,6 +164,7 @@ void Search::updateStatsAfterPlayout(SearchNode& node, SearchThread& thread, boo
   }
 }
 
+#ifndef KATAHEX
 //Recompute all the stats of this node based on its children, except its visits and virtual losses, which are not child-dependent and
 //are updated in the manner specified.
 //Assumes this node has an nnOutput
@@ -423,7 +427,7 @@ void Search::adjustEvalsFromCacheHelper(
     *utilityAvg += cacheFrac * (cacheAvgUtility - *utilityAvg);
   }
 }
-
+#endif
 
 void Search::downweightBadChildrenAndNormalizeWeight(
   int numChildren,
@@ -436,7 +440,12 @@ void Search::downweightBadChildrenAndNormalizeWeight(
   if(numChildren <= 0 || currentTotalWeight <= 0.0)
     return;
 
-  if(searchParams.valueWeightExponent == 0 || mirroringPla != C_EMPTY) {
+  double exponent = searchParams.valueWeightExponent;
+#ifndef KATAHEX
+  if(mirroringPla != C_EMPTY)
+    exponent = 0;
+#endif
+  if(exponent == 0) {
     for(int i = 0; i<numChildren; i++) {
       if(statsBuf[i].weightAdjusted < amountToPrune) {
         currentTotalWeight -= statsBuf[i].weightAdjusted;
@@ -505,7 +514,7 @@ void Search::downweightBadChildrenAndNormalizeWeight(
     double z = (statsBuf[i].selfUtility - simpleValue) / stdevs[i];
     //Also just for numeric sanity, make sure everything has some tiny minimum value.
     double p = valueWeightDistribution->getCdf(z) + 0.0001;
-    statsBuf[i].weightAdjusted *= pow(p, searchParams.valueWeightExponent);
+    statsBuf[i].weightAdjusted *= pow(p, exponent);
     totalNewUnnormWeight += statsBuf[i].weightAdjusted;
   }
 

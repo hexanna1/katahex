@@ -11,10 +11,6 @@ static double cpuctExploration(double totalChildWeight, const SearchParams& sear
     searchParams.cpuctExplorationLog * log((totalChildWeight + searchParams.cpuctExplorationBase) / searchParams.cpuctExplorationBase);
 }
 
-static double cpuctExplorationHuman(double totalChildWeight, const SearchParams& searchParams) {
-  return searchParams.humanSLCpuctExploration + searchParams.humanSLCpuctPermanent * sqrt(totalChildWeight);
-}
-
 //Tiny constant to add to numerator of puct formula to make it positive
 //even when visits = 0.
 static constexpr double TOTALCHILDWEIGHT_PUCT_OFFSET = 0.01;
@@ -27,6 +23,12 @@ double Search::getExploreScaling(
     * sqrt(totalChildWeight + TOTALCHILDWEIGHT_PUCT_OFFSET)
     * parentUtilityStdevFactor;
 }
+
+#ifndef KATAHEX
+static double cpuctExplorationHuman(double totalChildWeight, const SearchParams& searchParams) {
+  return searchParams.humanSLCpuctExploration + searchParams.humanSLCpuctPermanent * sqrt(totalChildWeight);
+}
+
 double Search::getExploreScalingHuman(
   double totalChildWeight
 ) const {
@@ -34,6 +36,7 @@ double Search::getExploreScalingHuman(
     cpuctExplorationHuman(totalChildWeight, searchParams)
     * sqrt(totalChildWeight + TOTALCHILDWEIGHT_PUCT_OFFSET);
 }
+#endif
 
 double Search::getExploreSelectionValue(
   double exploreScaling,
@@ -98,6 +101,9 @@ static void maybeApplyWideRootNoise(
 }
 
 
+#ifdef KATAHEX
+#include "../../games/search/searchexplorehelpers.inc"
+#else
 double Search::getExploreSelectionValueOfChild(
   const SearchNode& parent, const float* parentPolicyProbs, const SearchNode* child,
   Loc moveLoc,
@@ -261,6 +267,7 @@ double Search::getReducedPlaySelectionWeight(
     return childWeightWeRetrospectivelyWanted;
   return childWeight;
 }
+#endif
 
 double Search::getFpuValueForChildrenAssumeVisited(
   const SearchNode& node, Player pla, bool isRoot, double policyProbMassVisited,
@@ -309,7 +316,11 @@ double Search::getFpuValueForChildrenAssumeVisited(
   {
     double fpuReductionMax = isRoot ? searchParams.rootFpuReductionMax : searchParams.fpuReductionMax;
     double fpuLossProp = isRoot ? searchParams.rootFpuLossProp : searchParams.fpuLossProp;
+#ifdef KATAHEX
+    double utilityRadius = searchParams.winLossUtilityFactor;
+#else
     double utilityRadius = searchParams.winLossUtilityFactor + searchParams.staticScoreUtilityFactor + searchParams.dynamicScoreUtilityFactor;
+#endif
 
     double reduction = fpuReductionMax * sqrt(policyProbMassVisited);
     fpuValue = pla == P_WHITE ? parentUtilityForFPU - reduction : parentUtilityForFPU + reduction;
@@ -321,6 +332,7 @@ double Search::getFpuValueForChildrenAssumeVisited(
 }
 
 
+#ifndef KATAHEX
 //Select the existing child furthest behind its share of the snapshot distribution, counting virtual losses as
 //weight as in PUCT. Never creates a new child, except for a root focus target, which is weightless.
 //Sets bestChildIdx to -1 if no child has a positive share.
@@ -800,3 +812,4 @@ void Search::selectBestChildToDescend(
   }
 
 }
+#endif

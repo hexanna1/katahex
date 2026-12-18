@@ -6,8 +6,6 @@ import traceback
 import random
 import math
 import time
-import struct
-import json
 import datetime
 import logging
 import numpy as np
@@ -16,6 +14,7 @@ from typing import Dict, List
 
 import torch
 import torch.nn
+from katago.train.model_export import ModelWriter, write_metadata
 from torch.optim.swa_utils import AveragedModel
 from katago.train.model_pytorch import RMSNormMask
 
@@ -321,10 +320,18 @@ def main(args):
     extension = ".bin"
     mode = "wb"
     f = open(export_dir + "/" + filename_prefix + extension, mode)
-    def writeln(s):
-        f.write((str(s)+"\n").encode(encoding="ascii",errors="backslashreplace"))
-    def writestr(s):
-        f.write(s.encode(encoding="ascii",errors="backslashreplace"))
+    writer = ModelWriter(f)
+    writeln = writer.writeln
+    write_weights = writer.write_weights
+    write_transformer_norm = writer.write_transformer_norm
+    write_matmul = writer.write_matmul
+    write_normactconv = writer.write_normactconv
+    write_matbias = writer.write_matbias
+    write_activation = writer.write_activation
+    write_conv = writer.write_conv
+    write_biasmask = writer.write_biasmask
+    write_bn = writer.write_bn
+    write_conv_weight = writer.write_conv_weight
 
     # Ignore what's in the config if less than 11 since a lot of testing models
     # are on old version but actually have various new architectures.
@@ -418,134 +425,6 @@ def main(args):
         writeln(0)
 
 
-    def write_weights(weights):
-        # Little endian
-        reshaped = np.reshape(weights.detach().numpy(),[-1])
-        num_weights = len(reshaped)
-        writestr("@BIN@")
-        f.write(struct.pack(f'<{num_weights}f',*reshaped))
-        writestr("\n")
-
-    def write_conv_weight(name,convweight):
-        (out_channels, in_channels, diamy, diamx) = convweight.shape
-        dilation = 1
-        writeln(name)
-        writeln(diamy) #y
-        writeln(diamx) #x
-        writeln(in_channels)
-        writeln(out_channels)
-        writeln(dilation) #y
-        writeln(dilation) #x
-        # Torch order is oc,ic,y,x
-        # Desired output order is y,x,ic,oc
-        write_weights(torch.permute(convweight,(2,3,1,0)))
-
-    def write_conv(name,conv):
-        assert conv.bias is None
-        write_conv_weight(name, conv.weight)
-
-    def write_bn(name,normmask):
-        writeln(name)
-
-        writeln(normmask.c_in)
-        epsilon = 1e-20
-        writeln(epsilon)
-        has_gamma_or_scale = normmask.scale is not None or normmask.gamma is not None
-        has_beta = True
-        writeln(1 if has_gamma_or_scale else 0)
-        writeln(1 if has_beta else 0)
-
-        if hasattr(normmask,"running_mean") and normmask.running_mean is not None:
-            assert normmask.is_using_batchnorm
-            assert normmask.running_mean.shape == (normmask.c_in,)
-            write_weights(normmask.running_mean)
-        else:
-            assert not normmask.is_using_batchnorm
-            write_weights(torch.zeros(normmask.c_in, dtype=torch.float))
-
-        if hasattr(normmask,"running_std") and normmask.running_std is not None:
-            assert normmask.is_using_batchnorm
-            assert normmask.running_std.shape == (normmask.c_in,)
-            write_weights(torch.maximum(torch.tensor(1e-20), normmask.running_std * normmask.running_std - epsilon))
-        else:
-            assert not normmask.is_using_batchnorm
-            write_weights((1.0-epsilon) * torch.ones(normmask.c_in, dtype=torch.float))
-
-        if normmask.scale is not None:
-            if normmask.gamma is not None:
-                assert normmask.gamma.shape == (1, normmask.c_in, 1, 1)
-                assert has_gamma_or_scale
-                if normmask.gamma_weight_decay_center_1:
-                    write_weights(normmask.scale * (normmask.gamma+1.0))
-                else:
-                    write_weights(normmask.scale * normmask.gamma)
-            else:
-                assert has_gamma_or_scale
-                write_weights(normmask.scale * torch.ones(normmask.c_in, dtype=torch.float, device="cpu"))
-        else:
-            if normmask.gamma is not None:
-                assert normmask.gamma.shape == (1, normmask.c_in, 1, 1)
-                assert has_gamma_or_scale
-                if normmask.gamma_weight_decay_center_1:
-                    write_weights(normmask.gamma+1.0)
-                else:
-                    write_weights(normmask.gamma)
-            else:
-                assert not has_gamma_or_scale
-                pass
-
-        assert normmask.beta.shape == (1, normmask.c_in, 1, 1)
-        write_weights(normmask.beta)
-
-    def write_biasmask(name,biasmask):
-        writeln(name)
-
-        writeln(biasmask.c_in)
-        epsilon = 1e-20
-        writeln(epsilon)
-        has_gamma_or_scale = biasmask.scale is not None
-        has_beta = True
-        writeln(1 if has_gamma_or_scale else 0)
-        writeln(1 if has_beta else 0)
-
-        write_weights(torch.zeros(biasmask.c_in, dtype=torch.float))
-        write_weights((1.0-epsilon) * torch.ones(biasmask.c_in, dtype=torch.float))
-
-        if biasmask.scale is not None:
-            write_weights(biasmask.scale * torch.ones(biasmask.c_in, dtype=torch.float, device="cpu"))
-
-        assert biasmask.beta.shape == (1, biasmask.c_in, 1, 1)
-        write_weights(biasmask.beta)
-
-    def write_activation(name, activation):
-        writeln(name)
-        if isinstance(activation,torch.nn.ReLU):
-            writeln("ACTIVATION_RELU")
-        elif isinstance(activation,torch.nn.Mish):
-            writeln("ACTIVATION_MISH")
-        elif isinstance(activation,torch.nn.SiLU):
-            writeln("ACTIVATION_SILU")
-        elif isinstance(activation,torch.nn.Identity):
-            writeln("ACTIVATION_IDENTITY")
-        else:
-            assert False, f"Activation not supported for export: {activation}"
-
-
-    def write_matmul(name,linearweight):
-        writeln(name)
-        (out_channels,in_channels) = linearweight.shape
-        writeln(in_channels)
-        writeln(out_channels)
-        # Torch order is oc,ic
-        # Desired output order is ic,oc
-        write_weights(torch.permute(linearweight,(1,0)))
-
-    def write_matbias(name,linearbias):
-        writeln(name)
-        (out_channels,) = linearbias.shape
-        writeln(out_channels)
-        write_weights(linearbias)
-
     def write_rmsnorm(name,rmsnormmask):
         writeln(name)
         writeln(rmsnormmask.c_in)
@@ -564,47 +443,6 @@ def main(args):
             write_weights(rmsnormmask.gamma)
         assert rmsnormmask.beta.shape == (rmsnormmask.c_in,)
         write_weights(rmsnormmask.beta)
-
-    def write_normactconv(name,normactconv):
-        if normactconv.c_gpool is None:
-            assert normactconv.convpool is None
-            if normactconv.conv1x1 is None:
-                write_bn(name+".norm", normactconv.norm)
-                write_activation(name+".act", normactconv.act)
-                write_conv(name+".conv", normactconv.conv)
-            else:
-                write_bn(name+".norm", normactconv.norm)
-                write_activation(name+".act", normactconv.act)
-                # Torch conv order is oc,ic,h,w
-                # We want to add the 1x1 conv to the center of the h,w
-                h,w = (normactconv.conv.weight.shape[2],normactconv.conv.weight.shape[3])
-                assert h % 2 == 1, "Conv1x1 can't be merged with even-sized convolution kernel"
-                assert w % 2 == 1, "Conv1x1 can't be merged with even-sized convolution kernel"
-                combined_conv = normactconv.conv.weight.detach().clone()
-                combined_conv[:,:,h//2:h//2+1,w//2:w//2+1] += normactconv.conv1x1.weight
-                assert normactconv.conv.bias is None
-                assert normactconv.conv1x1.bias is None
-                write_conv_weight(name+".conv", combined_conv)
-        else:
-            assert normactconv.convpool is not None
-            assert normactconv.conv1x1 is None
-            write_bn(name+".norm", normactconv.norm)
-            write_activation(name+".act", normactconv.act)
-            write_conv(name+".convpool.conv1r", normactconv.convpool.conv1r)
-            write_conv(name+".convpool.conv1g", normactconv.convpool.conv1g)
-            write_bn(name+".convpool.normg", normactconv.convpool.normg)
-            write_activation(name+".convpool.actg", normactconv.convpool.actg)
-            write_matmul(name+".convpool.linear_g", normactconv.convpool.linear_g.weight)
-            assert normactconv.convpool.linear_g.bias is None
-
-    def write_transformer_norm(name,rmsnorm):
-        """Write an inline RMSNorm (torch.nn.RMSNorm) used inside transformer blocks.
-        These are simpler than the trunk-final RMSNormMask: just a weight vector, no bias, no spatial modes."""
-        writeln(name)
-        num_channels = rmsnorm.weight.shape[0]
-        writeln(num_channels)
-        writeln(rmsnorm.eps)
-        write_weights(rmsnorm.weight)
 
     def write_transformer_attention_block(name,block):
         assert not getattr(block, 'use_qk_norm', False), \
@@ -880,26 +718,7 @@ def main(args):
         write_model(model)
     f.close()
 
-    with open(os.path.join(export_dir,"metadata.json"),"w") as f:
-        train_state = other_state_dict.get("train_state", {})
-        data = {}
-        if "global_step_samples" in train_state:
-            data["global_step_samples"] = train_state["global_step_samples"]
-        if "total_num_data_rows" in train_state:
-            data["total_num_data_rows"] = train_state["total_num_data_rows"]
-        if "running_metrics" in other_state_dict:
-            assert sorted(list(other_state_dict["running_metrics"].keys())) == ["sums", "weights"]
-            data["extra_stats"] = {
-                "sums": { key: value for (key,value) in other_state_dict["running_metrics"]["sums"].items() if "sopt" not in key and "lopt" not in key },
-                "weights": { key: value for (key,value) in other_state_dict["running_metrics"]["weights"].items() if "sopt" not in key and "lopt" not in key },
-            }
-            if "last_val_metrics" in other_state_dict and "sums" in other_state_dict["last_val_metrics"] and "weights" in other_state_dict["last_val_metrics"]:
-                data["extra_stats"]["last_val_metrics"] = {
-                    "sums": { key: value for (key,value) in other_state_dict["last_val_metrics"]["sums"].items() if "sopt" not in key and "lopt" not in key },
-                    "weights": { key: value for (key,value) in other_state_dict["last_val_metrics"]["weights"].items() if "sopt" not in key and "lopt" not in key },
-                }
-        json.dump(data,f)
-
+    write_metadata(export_dir, other_state_dict)
 
     logging.info("Exported at: ")
     logging.info(str(datetime.datetime.utcnow()) + " UTC")

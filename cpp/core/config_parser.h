@@ -57,6 +57,8 @@ class ConfigParser {
   std::string getFileName() const;
   std::string getContents() const;
   std::string getAllKeyVals() const;
+  // Write a standalone config with includes and overrides resolved.
+  void writeConfig(std::ostream& out) const;
 
   bool contains(const std::string& key) const;
   bool containsAny(const std::vector<std::string>& possibleKeys) const;

@@ -286,12 +286,15 @@ struct TransformerAttentionDesc {
   int vHeadDim;
   bool useRope;
   bool learnableRope;
+  bool graphAttention;
 
   TransformerRMSNormDesc preLN;
   MatMulLayerDesc qProj;
   MatMulLayerDesc kProj;
   MatMulLayerDesc vProj;
   MatMulLayerDesc outProj;
+  MatMulLayerDesc graphBiasInput;
+  MatMulLayerDesc graphBiasOutput;
 
   // For learnable RoPE: (numKVHeads, numPairs, 2) flattened
   int ropeNumKVHeads;
@@ -302,7 +305,7 @@ struct TransformerAttentionDesc {
   float ropeTheta;
 
   TransformerAttentionDesc();
-  TransformerAttentionDesc(std::istream& in, bool binaryFloats);
+  TransformerAttentionDesc(std::istream& in, bool binaryFloats, bool isGraphAttention = false);
   TransformerAttentionDesc(TransformerAttentionDesc&& other);
 
   TransformerAttentionDesc(const TransformerAttentionDesc&) = delete;
@@ -312,6 +315,10 @@ struct TransformerAttentionDesc {
 
   int64_t getNumParameters() const;
   void releaseWeights();
+
+  // Head-major bias over the requested board's compact playable tokens.
+  std::vector<float> computeGraphBias(int tensorLen) const;
+  std::vector<float> computeDenseGraphBias(int nnXLen, int nnYLen) const;
 
   // Compute cos/sin tables for RoPE given board dimensions.
   // Output tables are indexed as:

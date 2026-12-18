@@ -1,0 +1,223 @@
+/*
+ * board.h
+ * Originally from an unreleased project back in 2010, modified since.
+ * Authors: brettharrison (original), David Wu (original and later modifications).
+ */
+
+#ifndef GAME_BOARD_H_
+#define GAME_BOARD_H_
+
+#include "../core/global.h"
+#include "../core/hash.h"
+#include "../external/nlohmann_json/json.hpp"
+
+#ifndef COMPILE_MAX_BOARD_LEN
+#define COMPILE_MAX_BOARD_LEN 19
+#endif
+
+//TYPES AND CONSTANTS-----------------------------------------------------------------
+
+struct Board;
+
+enum class BoardShape : int8_t {
+  Y = 0,
+  BentY = 1,
+  Yavalath = 2,
+  Hex = 3,
+};
+
+namespace BoardShapeIO {
+  std::string toString(BoardShape shape);
+  bool tryParse(const std::string& s, BoardShape& shape);
+  BoardShape parse(const std::string& s);
+}
+
+//Player
+typedef int8_t Player;
+static constexpr Player P_BLACK = 1;
+static constexpr Player P_WHITE = 2;
+
+//Color of a point on the board
+typedef int8_t Color;
+static constexpr Color C_EMPTY = 0;
+static constexpr Color C_BLACK = 1;
+static constexpr Color C_WHITE = 2;
+static constexpr Color C_WALL = 3;
+static constexpr int NUM_BOARD_COLORS = 4;
+
+static inline Color getOpp(Color c)
+{return c ^ 3;}
+
+//Conversions for players and colors
+namespace PlayerIO {
+  char colorToChar(Color c);
+  std::string playerToStringShort(Player p);
+  std::string playerToString(Player p);
+  bool tryParsePlayer(const std::string& s, Player& pla);
+  Player parsePlayer(const std::string& s);
+}
+
+//Location of a point on the board
+//(x,y) is represented as (x+1) + (y+1)*(x_size+1)
+typedef short Loc;
+namespace Location
+{
+  Loc getLoc(int x, int y, int x_size);
+  int getX(Loc loc, int x_size);
+  int getY(Loc loc, int x_size);
+
+  void getAdjacentOffsets(short adj_offsets[8], int x_size);
+  std::string toString(Loc loc, int x_size, int y_size);
+  std::string toString(Loc loc, const Board& b);
+  std::string toStringMach(Loc loc, int x_size);
+  std::string toStringMach(Loc loc, const Board& b);
+
+  bool tryOfString(const std::string& str, int x_size, int y_size, Loc& result);
+  bool tryOfString(const std::string& str, const Board& b, Loc& result);
+  Loc ofString(const std::string& str, int x_size, int y_size);
+  Loc ofString(const std::string& str, const Board& b);
+
+  //Same, but will parse "null" as Board::NULL_LOC
+  bool tryOfStringAllowNull(const std::string& str, int x_size, int y_size, Loc& result);
+  bool tryOfStringAllowNull(const std::string& str, const Board& b, Loc& result);
+  Loc ofStringAllowNull(const std::string& str, int x_size, int y_size);
+  Loc ofStringAllowNull(const std::string& str, const Board& b);
+
+  std::vector<Loc> parseSequence(const std::string& str, const Board& b);
+}
+
+//Simple structure for storing moves. Not used below, but this is a convenient place to define it.
+STRUCT_NAMED_PAIR(Loc,loc,Player,pla,Move);
+
+//Fast lightweight board designed for playouts and simulations, where speed is essential.
+//Does not enforce player turn order.
+
+struct Board
+{
+  //Initialization------------------------------
+  //Initialize the zobrist hash.
+  //MUST BE CALLED AT PROGRAM START!
+  static void initHash();
+  static void initCaptureTable();//called in initHash for convenience
+
+  //Board parameters and Constants----------------------------------------
+
+#ifdef DEFAULT_GAME_HEX
+  static constexpr BoardShape DEFAULT_SHAPE = BoardShape::Hex;
+#else
+  static constexpr BoardShape DEFAULT_SHAPE = BoardShape::Y;
+#endif
+
+  static constexpr int MAX_LEN = COMPILE_MAX_BOARD_LEN;  //Maximum edge length allowed for the board
+  static constexpr int DEFAULT_LEN = std::min(MAX_LEN,19); //Default edge length for board if unspecified
+  static constexpr int MAX_PLAY_SIZE = MAX_LEN * MAX_LEN;  //Maximum number of playable spaces
+  static constexpr int MAX_ARR_SIZE = (MAX_LEN+1)*(MAX_LEN+2)+1; //Maximum size of arrays needed
+
+  //Location used to indicate an invalid spot on the board.
+  static constexpr Loc NULL_LOC = 0;
+  //Location used to indicate a pass move is desired.
+  static constexpr Loc PASS_LOC = 1;
+
+  //Zobrist Hashing------------------------------
+  static bool IS_ZOBRIST_INITALIZED;
+  static Hash128 ZOBRIST_SIZE_X_HASH[MAX_LEN+1];
+  static Hash128 ZOBRIST_SIZE_Y_HASH[MAX_LEN+1];
+  static Hash128 ZOBRIST_BOARD_SHAPE_HASH[4];
+  static Hash128 ZOBRIST_BOARD_HASH[MAX_ARR_SIZE][4];
+  static Hash128 ZOBRIST_MOVENUM_HASH[MAX_ARR_SIZE];
+  static Hash128 ZOBRIST_LASTMOVE_HASH[MAX_ARR_SIZE];
+  static Hash128 ZOBRIST_BOARD_HASH2[MAX_ARR_SIZE][4];
+  static Hash128 ZOBRIST_PLAYER_HASH[4];
+  static const Hash128 ZOBRIST_GAME_IS_OVER;
+
+  static bool IS_CAPTURETABLE_INITALIZED;
+  // 4^6=4096
+  // 4 means empty,black,white,any. "any" means the color outside the board at corner, which can be considered as any color
+  // 6 means 6 neighbors
+  // value=0 means no result, 1 means dead, 2 means captured or dominated(black captured is equal to white dominated)
+  static int8_t CAPTURE_TABLE[4096];
+
+  //Structs---------------------------------------
+
+  //Constructors---------------------------------
+  Board();  //Create Board of size (DEFAULT_LEN,DEFAULT_LEN)
+  Board(int x, int y); //Create Board of size (x,y)
+  Board(int x, int y, BoardShape shape); //Create Board of size (x,y) with the given shape
+  Board(const Board& other);
+
+  Board& operator=(const Board&) = default;
+
+  //Functions------------------------------------
+
+  bool isLegal(Loc loc, Player pla) const;
+  //Check if this location is on the board
+  bool isOnBoard(Loc loc) const;
+  bool isPlayablePoint(int x, int y) const;
+  int playableArea() const;
+  int sideMask(Loc loc) const;
+  int getAdjacentLocs(Loc loc, Loc buf[6]) const;
+  static bool isValidSizeForShape(int xSize, int ySize, BoardShape shape);
+  //Is this board empty?
+  bool isEmpty() const;
+  //Count the number of stones on the board
+  int numStonesOnBoard() const;
+  bool isDeadOrCaptured(Loc loc) const;
+  bool checkConnection(int8_t* buf, Player pla, bool includeJumpConnection) const;
+
+  //Sets the specified stone if possible, including overwriting existing stones.
+  //Returns false if location or color were out of range.
+  bool setStone(Loc loc, Color color);
+
+  //Sets multiple stones. Returns false for invalid locations, colors, or duplicate locations.
+  bool setStones(std::vector<Move> placements);
+
+  //Plays the specified move, assuming it is legal.
+  void playMoveAssumeLegal(Loc loc, Player pla);
+
+
+  Hash128 getSitHash(Player pla) const;
+
+
+  //Run some basic sanity checks on the board state, throws an exception if not consistent, for testing/debugging
+  void checkConsistency() const;
+  //For the moment, only used in testing since it does extra consistency checks.
+  //If we need a version to be used in "prod", we could make an efficient version maybe as operator==.
+  bool isEqualForTesting(const Board& other) const;
+
+  static Board parseBoard(int xSize, int ySize, const std::string& s);
+  static Board parseBoard(int xSize, int ySize, BoardShape shape, const std::string& s);
+  static Board parseBoard(int xSize, int ySize, const std::string& s, char lineDelimiter);
+  static Board parseBoard(int xSize, int ySize, BoardShape shape, const std::string& s, char lineDelimiter);
+  static void printBoard(std::ostream& out, const Board& board, Loc markLoc, const std::vector<Move>* hist);
+  static std::string toStringSimple(const Board& board, char lineDelimiter);
+  static nlohmann::json toJson(const Board& board);
+  //Data--------------------------------------------
+
+  int x_size;                  //Horizontal size of board
+  int y_size;                  //Vertical size of board
+  BoardShape shape;            //Playable board geometry
+  Color colors[MAX_ARR_SIZE];  //Color of each location on the board.
+  int movenum; //how many moves
+  int stonenum; //how many stones on board
+
+  /* PointList empty_list; //List of all empty locations on board */
+
+  Hash128 pos_hash; //A zobrist hash of the current board position (does not include player to move)
+
+  short adj_offsets[8]; //Indices 0-5: Offsets to add for adjacent triangular-hex points. 2 and 3 are +x and +y.
+
+  private:
+  bool checkHexConnection(int8_t* buf, Player pla, bool includeJumpConnection) const;
+  bool isHexDeadOrCaptured(Loc loc) const;
+  void init(int xS, int yS, BoardShape boardShape);
+
+  friend std::ostream& operator<<(std::ostream& out, const Board& board);
+
+
+  //static void monteCarloOwner(Player player, Board* board, int mc_counts[]);
+};
+
+
+
+
+#endif // GAME_BOARD_H_

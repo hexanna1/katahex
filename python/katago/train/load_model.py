@@ -61,9 +61,11 @@ def load_checkpoint(checkpoint_file, map_location="cpu"):
 
 def load_model(checkpoint_file, use_swa, device, pos_len=19, verbose=False):
     from ..train.model_pytorch import Model
-    from torch.optim.swa_utils import AveragedModel
+    return load_model_from_state(Model, load_checkpoint(checkpoint_file), checkpoint_file, use_swa, device, pos_len, verbose)
 
-    state_dict = load_checkpoint(checkpoint_file)
+
+def load_model_from_state(model_class, state_dict, checkpoint_file, use_swa, device, pos_len, verbose):
+    from torch.optim.swa_utils import AveragedModel
 
     if "config" in state_dict:
         model_config = state_dict["config"]
@@ -74,7 +76,7 @@ def load_model(checkpoint_file, use_swa, device, pos_len=19, verbose=False):
             model_config = json.load(f)
 
     logging.info(str(model_config))
-    model = Model(model_config,pos_len)
+    model = model_class(model_config,pos_len)
     model.initialize()
 
     # Strip off any "module." from when the model was saved with DDP or other things

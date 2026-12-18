@@ -1008,7 +1008,7 @@ endif()
 
 #--------------------------- KATAGO COMPILING AND LINKING --------------------------------------------------------------
 
-add_executable(katago
+set(KATAGO_SOURCES
   core/global.cpp
   core/base64.cpp
   core/bsearch.cpp
@@ -1134,6 +1134,12 @@ add_executable(katago
   command/writetrainingdata.cpp
   main.cpp
   )
+
+if(KATAGOMO_NATIVE)
+  include(../games/neuralnet/native/library.cmake)
+else()
+  add_executable(katago ${KATAGO_SOURCES})
+endif()
 
 if(USE_BACKEND STREQUAL "CUDA")
   target_compile_definitions(katago PRIVATE USE_CUDA_BACKEND)

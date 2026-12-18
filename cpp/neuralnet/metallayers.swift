@@ -808,7 +808,8 @@ struct GlobalPoolingLayer {
         maskTensor: MPSGraphTensor,
         maskSumTensor: MPSGraphTensor,
         maskSumSqrtS14M01Tensor: MPSGraphTensor,
-        optimizeIdentityMask: Bool = false
+        optimizeIdentityMask: Bool = false,
+        includePaddingInMax: Bool = false
     ) {
         let hwAxes = InputShape.getHWAxes()
         let channelAxis = InputShape.getChannelAxis()
@@ -842,10 +843,11 @@ struct GlobalPoolingLayer {
             let maskM1Tensor = graph.subtraction(graph.castIfNeeded(maskTensor, to: .float32), oneTensor, name: nil)
             let addition = graph.addition(source32, maskM1Tensor, name: nil)
 
-            maxTensor = graph.reductionMaximum(
-                with: addition,
-                axes: hwAxes,
-                name: nil)
+            // Removed padding would have contributed -1 to the dense maximum.
+            let maximum = graph.reductionMaximum(with: addition, axes: hwAxes, name: nil)
+            maxTensor = includePaddingInMax
+                ? graph.maximum(maximum, graph.constant(-1.0, dataType: .float32), name: nil)
+                : maximum
         }
 
         let concat = graph.concatTensors(
@@ -1074,6 +1076,9 @@ public func createSWNestedBottleneckResidualBlockDesc(
 }
 
 public class SWTransformerAttentionBlockDesc: BlockDescriptor {
+#if KATAGOMO_NATIVE
+    var graphGeometry: [Int: GraphAttentionGeometry]?
+#endif
     let numHeads: Int
     let numKVHeads: Int
     let qHeadDim: Int
@@ -1315,9 +1320,19 @@ struct TokenLayout {
     }
 }
 
+/// Maps a board canvas to its playable tokens while preserving coordinates for RoPE.
+protocol PackedBoardSequence {
+    var width: Int { get }
+    var points: [Int] { get }
+    func gather(_ graph: MPSGraph, _ source: MPSGraphTensor) -> MPSGraphTensor
+    func restore(_ graph: MPSGraph, _ source: MPSGraphTensor) -> MPSGraphTensor
+}
+
 /// Shared inputs of the token-major blocks.
 struct TokenContext {
     let graph: MPSGraph
+    let sequence: (any PackedBoardSequence)?
+    let maskTensor: MPSGraphTensor
     /// Mask [B*H*W, 1] in the compute data type, or nil when every position is on the board.
     let tokenMask: MPSGraphTensor?
     /// Additive attention key bias [B, 1, 1, H*W]: 0 on the board, a large negative value off it.
@@ -1328,7 +1343,10 @@ struct TokenContext {
 
     var seqLen: Int { nnXLen.intValue * nnYLen.intValue }
 
-    init(graph: MPSGraph, maskTensor: MPSGraphTensor, nnXLen: NSNumber, nnYLen: NSNumber, optimizeIdentityMask: Bool) {
+    init(graph: MPSGraph, maskTensor: MPSGraphTensor, nnXLen: NSNumber, nnYLen: NSNumber, optimizeIdentityMask: Bool,
+         sequence: (any PackedBoardSequence)?) {
+        self.sequence = sequence
+        self.maskTensor = maskTensor
         self.graph = graph
         self.nnXLen = nnXLen
         self.nnYLen = nnYLen
@@ -1460,12 +1478,14 @@ struct TokenAttentionBlock {
         if descriptor.useRope {
             // Query head h uses the frequencies of KV head h * numKVHeads / numHeads (matches Eigen).
             // Without GQA that is KV head h, so Q and K share one pair of tables.
-            let nnX = ctx.nnXLen.intValue
+            let nnX = ctx.sequence?.width ?? ctx.nnXLen.intValue
             let qTables = TokenAttentionBlock.makeRopeTables(
                 graph, descriptor: descriptor, numHeads: numHeads, seq: seq, nnX: nnX, dataType: dataType,
+                points: ctx.sequence?.points,
                 kvIndexForHead: { h in (h * numKVHeads) / numHeads })
             let kTables = numKVHeads == numHeads ? qTables : TokenAttentionBlock.makeRopeTables(
                 graph, descriptor: descriptor, numHeads: numKVHeads, seq: seq, nnX: nnX, dataType: dataType,
+                points: ctx.sequence?.points,
                 kvIndexForHead: { h in h })
             q = TokenAttentionBlock.applyRope(ctx, q, tables: qTables, numHeads: numHeads, headDim: qHeadDim)
             k = TokenAttentionBlock.applyRope(ctx, k, tables: kTables, numHeads: numKVHeads, headDim: qHeadDim)
@@ -1489,6 +1509,14 @@ struct TokenAttentionBlock {
         // scaledDotProductAttention op (macOS 15+) measured no faster than this on M1 and M4 Max.
         let khT = graph.transpose(kh, permutation: [0, 1, 3, 2], name: nil)
         var scores = graph.matrixMultiplication(primary: qh, secondary: khT, name: nil)
+#if KATAGOMO_NATIVE
+        if let geometries = descriptor.graphGeometry {
+            let bias = BentYSequence.attentionBias(
+                graph: graph, geometries: geometries, width: ctx.sequence?.width ?? ctx.nnXLen.intValue,
+                tokens: seq, heads: numHeads, mask: graph.castIfNeeded(ctx.maskTensor, to: .float32))
+            scores = graph.addition(scores, graph.castIfNeeded(bias, to: dataType), name: nil)
+        }
+#endif
         if let keyBias = ctx.keyBias {
             scores = graph.addition(scores, keyBias, name: nil)
         }
@@ -1545,7 +1573,7 @@ struct TokenAttentionBlock {
     /// the sine is negated on the first element of each pair.
     static func makeRopeTables(
         _ graph: MPSGraph, descriptor: SWTransformerAttentionBlockDesc,
-        numHeads: Int, seq: Int, nnX: Int, dataType: MPSDataType, kvIndexForHead: (Int) -> Int
+        numHeads: Int, seq: Int, nnX: Int, dataType: MPSDataType, points: [Int]?, kvIndexForHead: (Int) -> Int
     ) -> (MPSGraphTensor, MPSGraphTensor) {
         // desc.cpp validates that learnable-rope models always carry frequencies; without this check
         // a nil pointer would silently fall through to the fixed-theta branch with theta=0 (NaN tables).
@@ -1559,8 +1587,9 @@ struct TokenAttentionBlock {
         var cosBuf = [Float32](repeating: 0, count: seq * width)
         var sinBuf = [Float32](repeating: 0, count: seq * width)
         for xy in 0..<seq {
-            let y = xy / nnX
-            let x = xy % nnX
+            let point = points?[xy] ?? xy
+            let y = point / nnX
+            let x = point % nnX
             for h in 0..<numHeads {
                 let kvh = kvIndexForHead(h)
                 for p in 0..<numPairs {
@@ -1851,7 +1880,8 @@ struct BlockStack {
         blockDescriptors: [BlockDescriptor],
         nnXLen: NSNumber,
         nnYLen: NSNumber,
-        optimizeIdentityMask: Bool = false
+        optimizeIdentityMask: Bool = false,
+        sequence: (any PackedBoardSequence)? = nil
     ) {
         var x = sourceTensor
         var tokenContext: TokenContext? = nil
@@ -1866,7 +1896,7 @@ struct BlockStack {
                 if tokenContext == nil {
                     tokenContext = TokenContext(
                         graph: graph, maskTensor: maskTensor, nnXLen: nnXLen, nnYLen: nnYLen,
-                        optimizeIdentityMask: optimizeIdentityMask)
+                        optimizeIdentityMask: optimizeIdentityMask, sequence: sequence)
                 }
                 let tokens = TokenLayout.fromNCHW(graph, x)
                 let out = TokenBlocks.apply(tokenContext!, tokens, Array(blockDescriptors[i..<runEnd]))
@@ -2193,6 +2223,8 @@ public func createSWTrunkDesc(
 /// A structure representing a ResNet trunk for a neural network
 struct Trunk {
     let resultTensor: MPSGraphTensor
+    let resultMask: MPSGraphTensor
+    let outputSequence: (any PackedBoardSequence)?
 
     static func getBlockSourceTensor(
         graph: MPSGraph,
@@ -2240,7 +2272,9 @@ struct Trunk {
         maskSumSqrtS14M01Tensor: MPSGraphTensor,
         nnXLen: NSNumber,
         nnYLen: NSNumber,
-        optimizeIdentityMask: Bool = false
+        optimizeIdentityMask: Bool = false,
+        sequence: (any PackedBoardSequence)? = nil,
+        keepPacked: Bool = false
     ) {
         let initialConv = ConvLayer(
             graph: graph,
@@ -2271,23 +2305,28 @@ struct Trunk {
             nnYLen: nnYLen,
             numChannels: descriptor.initialMatMul.outChannels)
 
+        let blockMask = sequence?.gather(graph, maskTensor) ?? maskTensor
         let blocks = BlockStack(
             graph: graph,
-            sourceTensor: blockSourceTensor,
-            maskTensor: maskTensor,
+            sourceTensor: sequence?.gather(graph, blockSourceTensor) ?? blockSourceTensor,
+            maskTensor: blockMask,
             maskSumTensor: maskSumTensor,
             maskSumSqrtS14M01Tensor: maskSumSqrtS14M01Tensor,
             blockDescriptors: descriptor.blockDescriptors,
-            nnXLen: nnXLen,
-            nnYLen: nnYLen,
-            optimizeIdentityMask: optimizeIdentityMask)
+            nnXLen: sequence.map { $0.points.count as NSNumber } ?? nnXLen,
+            nnYLen: sequence == nil ? nnYLen : 1,
+            optimizeIdentityMask: optimizeIdentityMask,
+            sequence: sequence)
+        outputSequence = keepPacked ? sequence : nil
+        resultMask = keepPacked ? blockMask : maskTensor
+        let output = keepPacked ? blocks.resultTensor : sequence?.restore(graph, blocks.resultTensor) ?? blocks.resultTensor
 
         // RMSNorm trunk tip uses a fused activation; standard uses BatchNorm followed by a separate activation.
         if descriptor.trunkNormKind == TRUNK_NORM_KIND_RMSNORM {
             let trunkTipRMSNorm = TrunkRMSNormLayer(
                 graph: graph,
-                sourceTensor: blocks.resultTensor,
-                maskTensor: maskTensor,
+                sourceTensor: output,
+                maskTensor: resultMask,
                 descriptor: descriptor.trunkTipRMSNorm,
                 activationKind: descriptor.trunkTipActivation)
 
@@ -2295,11 +2334,11 @@ struct Trunk {
         } else {
             let trunkTipBN = BatchNormLayer(
                 graph: graph,
-                sourceTensor: blocks.resultTensor,
-                maskTensor: maskTensor,
+                sourceTensor: output,
+                maskTensor: resultMask,
                 descriptor: descriptor.trunkTipBN,
-                nnXLen: nnXLen,
-                nnYLen: nnYLen,
+                nnXLen: outputSequence.map { $0.points.count as NSNumber } ?? nnXLen,
+                nnYLen: outputSequence == nil ? nnYLen : 1,
                 optimizeIdentityMask: optimizeIdentityMask)
 
             let trunkTipActivation = ActivationLayer(
@@ -2434,7 +2473,8 @@ struct PolicyHead {
         maskSumSqrtS14M01Tensor: MPSGraphTensor,
         nnXLen: NSNumber,
         nnYLen: NSNumber,
-        optimizeIdentityMask: Bool = false
+        optimizeIdentityMask: Bool = false,
+        includePaddingInMax: Bool = false
     ) {
         let p1Conv = ConvLayer(
             graph: graph,
@@ -2470,7 +2510,8 @@ struct PolicyHead {
             maskTensor: maskTensor,
             maskSumTensor: maskSumTensor,
             maskSumSqrtS14M01Tensor: maskSumSqrtS14M01Tensor,
-            optimizeIdentityMask: optimizeIdentityMask)
+            optimizeIdentityMask: optimizeIdentityMask,
+            includePaddingInMax: includePaddingInMax)
 
         assert(g1Concat.resultTensor.shape?[1] == descriptor.gpoolToBiasMul.inChannels)
 

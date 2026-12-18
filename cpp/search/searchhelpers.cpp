@@ -151,6 +151,9 @@ void Search::addDirichletNoise(const SearchParams& searchParams, Rand& rand, int
 }
 
 
+#ifdef KATAHEX
+#include "../../games/search/searchhelpers.inc"
+#else
 std::shared_ptr<NNOutput>* Search::maybeAddPolicyNoiseAndTemp(SearchThread& thread, bool isRoot, const NNOutput* oldNNOutput) const {
   if(!isRoot)
     return NULL;
@@ -615,3 +618,4 @@ void Search::getSelfUtilityLCBAndRadius(const SearchNode& parent, const SearchNo
   lcbBuf = selfUtility - radius;
   radiusBuf = radius;
 }
+#endif
