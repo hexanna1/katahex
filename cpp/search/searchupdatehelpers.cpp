@@ -12,16 +12,22 @@ void Search::addLeafValue(
   SearchNode& node,
   double winLossValue,
   double noResultValue,
+#ifndef KATAHEX
   double scoreMean,
   double scoreMeanSq,
   double lead,
+#endif
   double weight,
   bool isTerminal,
   bool assumeNoExistingWeight
 ) {
+#ifdef KATAHEX
+  double utility = getResultUtility(winLossValue, noResultValue);
+#else
   double utility =
     getResultUtility(winLossValue, noResultValue)
     + getScoreUtility(scoreMean, scoreMeanSq);
+#endif
 
   if(searchParams.subtreeValueBiasFactor != 0 && !isTerminal && node.subtreeValueBiasTableEntry != nullptr) {
     SubtreeValueBiasEntry& entry = *(node.subtreeValueBiasTableEntry);
@@ -44,9 +50,11 @@ void Search::addLeafValue(
     while(node.statsLock.test_and_set(std::memory_order_acquire));
     node.stats.winLossValueAvg.store(winLossValue,std::memory_order_release);
     node.stats.noResultValueAvg.store(noResultValue,std::memory_order_release);
+#ifndef KATAHEX
     node.stats.scoreMeanAvg.store(scoreMean,std::memory_order_release);
     node.stats.scoreMeanSqAvg.store(scoreMeanSq,std::memory_order_release);
     node.stats.leadAvg.store(lead,std::memory_order_release);
+#endif
     node.stats.utilityAvg.store(utility,std::memory_order_release);
     node.stats.utilitySqAvg.store(utilitySq,std::memory_order_release);
     node.stats.weightSqSum.store(weightSq,std::memory_order_release);
@@ -68,9 +76,11 @@ void Search::addLeafValue(
 
     node.stats.winLossValueAvg.store((node.stats.winLossValueAvg.load(std::memory_order_relaxed) * oldWeightSum + winLossValue * weight)/newWeightSum,std::memory_order_release);
     node.stats.noResultValueAvg.store((node.stats.noResultValueAvg.load(std::memory_order_relaxed) * oldWeightSum + noResultValue * weight)/newWeightSum,std::memory_order_release);
+#ifndef KATAHEX
     node.stats.scoreMeanAvg.store((node.stats.scoreMeanAvg.load(std::memory_order_relaxed) * oldWeightSum + scoreMean * weight)/newWeightSum,std::memory_order_release);
     node.stats.scoreMeanSqAvg.store((node.stats.scoreMeanSqAvg.load(std::memory_order_relaxed) * oldWeightSum + scoreMeanSq * weight)/newWeightSum,std::memory_order_release);
     node.stats.leadAvg.store((node.stats.leadAvg.load(std::memory_order_relaxed) * oldWeightSum + lead * weight)/newWeightSum,std::memory_order_release);
+#endif
     node.stats.utilityAvg.store((node.stats.utilityAvg.load(std::memory_order_relaxed) * oldWeightSum + utility * weight)/newWeightSum,std::memory_order_release);
     node.stats.utilitySqAvg.store((node.stats.utilitySqAvg.load(std::memory_order_relaxed) * oldWeightSum + utilitySq * weight)/newWeightSum,std::memory_order_release);
     node.stats.weightSqSum.store(node.stats.weightSqSum.load(std::memory_order_relaxed) + weightSq,std::memory_order_release);
@@ -86,6 +96,7 @@ void Search::addCurrentNNOutputAsLeafValue(SearchNode& node, bool assumeNoExisti
   //Values in the search are from the perspective of white positive always
   double winLossValue = (double)nnOutput->whiteWinProb - (double)nnOutput->whiteLossProb;
   double noResultProb = (double)nnOutput->whiteNoResultProb;
+#ifndef KATAHEX
   double scoreMean = (double)nnOutput->whiteScoreMean;
   double scoreMeanSq = (double)nnOutput->whiteScoreMeanSq;
   double lead = (double)nnOutput->whiteLead;
@@ -107,20 +118,31 @@ void Search::addCurrentNNOutputAsLeafValue(SearchNode& node, bool assumeNoExisti
     );
   }
 
+#endif
   double weight = computeWeightFromNNOutput(nnOutput);
+#ifdef KATAHEX
+  addLeafValue(node,winLossValue,noResultProb,weight,false,assumeNoExistingWeight);
+#else
   addLeafValue(node,winLossValue,noResultProb,scoreMean,scoreMeanSq,lead,weight,false,assumeNoExistingWeight);
+#endif
 }
 
 double Search::computeWeightFromNNOutput(const NNOutput* nnOutput) const {
   if(!searchParams.useUncertainty)
     return 1.0;
+#ifndef KATAHEX
   if(!nnEvaluator->supportsShorttermError())
     return 1.0;
 
   double scoreMean = (double)nnOutput->whiteScoreMean;
+#endif
   double utilityUncertaintyWL = searchParams.winLossUtilityFactor * nnOutput->shorttermWinlossError;
+#ifdef KATAHEX
+  double utilityUncertainty = utilityUncertaintyWL;
+#else
   double utilityUncertaintyScore = getApproxScoreUtilityDerivative(scoreMean) * nnOutput->shorttermScoreError;
   double utilityUncertainty = utilityUncertaintyWL + utilityUncertaintyScore;
+#endif
 
   double poweredUncertainty;
   if(searchParams.uncertaintyExponent == 1.0)
@@ -134,7 +156,6 @@ double Search::computeWeightFromNNOutput(const NNOutput* nnOutput) const {
   double weight = searchParams.uncertaintyCoeff / (poweredUncertainty + baselineUncertainty);
   return weight;
 }
-
 
 void Search::updateStatsAfterPlayout(SearchNode& node, SearchThread& thread, bool isRoot) {
   //The thread that grabs a 0 from this peforms the recomputation of stats.
@@ -172,7 +193,9 @@ void Search::recomputeNodeStats(SearchNode& node, SearchThread& thread, int numV
   ConstSearchNodeChildrenReference children = node.getChildren();
   int childrenCapacity = children.getCapacity();
   double origTotalChildWeight = 0.0;
+#ifndef KATAHEX
   int64_t thisNodeVisits = 1; // 1 = own visit
+#endif
   for(int i = 0; i<childrenCapacity; i++) {
     const SearchChildPointer& childPointer = children[i];
     const SearchNode* child = childPointer.getIfAllocated();
@@ -193,10 +216,13 @@ void Search::recomputeNodeStats(SearchNode& node, SearchThread& thread, int numV
     stats.prevMoveLoc = moveLoc;
 
     origTotalChildWeight += stats.weightAdjusted;
+#ifndef KATAHEX
     thisNodeVisits += edgeVisits;
+#endif
     numGoodChildren++;
   }
 
+#ifndef KATAHEX
   //Take the visit cap snapshot if this update brings a capped node to its cap, using the child weights before
   //noise pruning and downweighting. It is installed under statsLock below.
   VisitCapSnapshot* newVisitCapSnapshot = NULL;
@@ -214,10 +240,15 @@ void Search::recomputeNodeStats(SearchNode& node, SearchThread& thread, int numV
     }
   }
 
+#endif
   //Always tracks the sum of statsBuf[i].weightAdjusted across the children.
   double currentTotalChildWeight = origTotalChildWeight;
 
+#ifdef KATAHEX
+  if(searchParams.useNoisePruning && numGoodChildren > 0) {
+#else
   if(searchParams.useNoisePruning && numGoodChildren > 0 && !(searchParams.antiMirror && mirroringPla != C_EMPTY)) {
+#endif
     double policyProbsBuf[NNPos::MAX_NN_POLICY_SIZE];
     {
       const NNOutput* nnOutput = node.getNNOutput();
@@ -250,9 +281,11 @@ void Search::recomputeNodeStats(SearchNode& node, SearchThread& thread, int numV
 
   double winLossValueSum = 0.0;
   double noResultValueSum = 0.0;
+#ifndef KATAHEX
   double scoreMeanSum = 0.0;
   double scoreMeanSqSum = 0.0;
   double leadSum = 0.0;
+#endif
   double utilitySum = 0.0;
   double utilitySqSum = 0.0;
   double weightSqSum = 0.0;
@@ -265,9 +298,11 @@ void Search::recomputeNodeStats(SearchNode& node, SearchThread& thread, int numV
 
     winLossValueSum += desiredWeight * stats.winLossValueAvg;
     noResultValueSum += desiredWeight * stats.noResultValueAvg;
+#ifndef KATAHEX
     scoreMeanSum += desiredWeight * stats.scoreMeanAvg;
     scoreMeanSqSum += desiredWeight * stats.scoreMeanSqAvg;
     leadSum += desiredWeight * stats.leadAvg;
+#endif
     utilitySum += desiredWeight * stats.utilityAvg;
     utilitySqSum += desiredWeight * stats.utilitySqAvg;
     weightSqSum += weightScaling * weightScaling * stats.weightSqSum;
@@ -280,12 +315,16 @@ void Search::recomputeNodeStats(SearchNode& node, SearchThread& thread, int numV
     double winProb = (double)nnOutput->whiteWinProb;
     double lossProb = (double)nnOutput->whiteLossProb;
     double noResultProb = (double)nnOutput->whiteNoResultProb;
+#ifdef KATAHEX
+    double utility = getResultUtility(winProb-lossProb, noResultProb);
+#else
     double scoreMean = (double)nnOutput->whiteScoreMean;
     double scoreMeanSq = (double)nnOutput->whiteScoreMeanSq;
     double lead = (double)nnOutput->whiteLead;
     double utility =
       getResultUtility(winProb-lossProb, noResultProb)
       + getScoreUtility(scoreMean, scoreMeanSq);
+#endif
 
     if(searchParams.subtreeValueBiasFactor != 0 && node.subtreeValueBiasTableEntry != nullptr) {
       SubtreeValueBiasEntry& entry = *(node.subtreeValueBiasTableEntry);
@@ -327,9 +366,11 @@ void Search::recomputeNodeStats(SearchNode& node, SearchThread& thread, int numV
     double weight = computeWeightFromNNOutput(nnOutput);
     winLossValueSum += (winProb - lossProb) * weight;
     noResultValueSum += noResultProb * weight;
+#ifndef KATAHEX
     scoreMeanSum += scoreMean * weight;
     scoreMeanSqSum += scoreMeanSq * weight;
     leadSum += lead * weight;
+#endif
     utilitySum += utility * weight;
     utilitySqSum += utility * utility * weight;
     weightSqSum += weight * weight;
@@ -338,14 +379,17 @@ void Search::recomputeNodeStats(SearchNode& node, SearchThread& thread, int numV
 
   double winLossValueAvg = winLossValueSum / weightSum;
   double noResultValueAvg = noResultValueSum / weightSum;
+#ifndef KATAHEX
   double scoreMeanAvg = scoreMeanSum / weightSum;
   double scoreMeanSqAvg = scoreMeanSqSum / weightSum;
   double leadAvg = leadSum / weightSum;
+#endif
   double utilityAvg = utilitySum / weightSum;
   double utilitySqAvg = utilitySqSum / weightSum;
 
   double oldUtilityAvg = utilityAvg;
   utilityAvg += getPatternBonus(node.patternBonusHash,getOpp(node.nextPla));
+#ifndef KATAHEX
   //Note that root node does not use eval cache for its aggregate values
   if(searchParams.useEvalCache && searchParams.useGraphSearch && node.evalCacheEntry != nullptr && mirroringPla == C_EMPTY && (&node != rootNode) && !node.forceNonTerminal) {
     adjustEvalsFromCacheHelper(
@@ -359,32 +403,40 @@ void Search::recomputeNodeStats(SearchNode& node, SearchThread& thread, int numV
       &utilityAvg
     );
   }
+#endif
   utilitySqAvg = utilitySqAvg + (utilityAvg * utilityAvg - oldUtilityAvg * oldUtilityAvg);
 
   //TODO statslock may be unnecessary now with the dirtyCounter mechanism?
   while(node.statsLock.test_and_set(std::memory_order_acquire));
   node.stats.winLossValueAvg.store(winLossValueAvg,std::memory_order_release);
   node.stats.noResultValueAvg.store(noResultValueAvg,std::memory_order_release);
+#ifndef KATAHEX
   node.stats.scoreMeanAvg.store(scoreMeanAvg,std::memory_order_release);
   node.stats.scoreMeanSqAvg.store(scoreMeanSqAvg,std::memory_order_release);
   node.stats.leadAvg.store(leadAvg,std::memory_order_release);
+#endif
   node.stats.utilityAvg.store(utilityAvg,std::memory_order_release);
   node.stats.utilitySqAvg.store(utilitySqAvg,std::memory_order_release);
   node.stats.weightSqSum.store(weightSqSum,std::memory_order_release);
   node.stats.weightSum.store(weightSum,std::memory_order_release);
   node.stats.visits.fetch_add(numVisitsToAdd,std::memory_order_release);
+#ifndef KATAHEX
   if(newVisitCapSnapshot != NULL) {
     VisitCapSnapshot* expected = NULL;
     if(node.visitCapSnapshot.compare_exchange_strong(expected, newVisitCapSnapshot, std::memory_order_acq_rel))
       newVisitCapSnapshot = NULL;
   }
+#endif
   node.statsLock.clear(std::memory_order_release);
+#ifndef KATAHEX
 
   //Stats updates of a node are serialized, so the compare-exchange should never fail, but avoid leaking if it does.
   if(newVisitCapSnapshot != NULL)
     delete newVisitCapSnapshot;
+#endif
 }
 
+#ifndef KATAHEX
 void Search::adjustEvalsFromCacheHelper(
   const std::shared_ptr<EvalCacheEntry>& evalCacheEntry,
   int64_t thisNodeVisits,
@@ -423,7 +475,7 @@ void Search::adjustEvalsFromCacheHelper(
     *utilityAvg += cacheFrac * (cacheAvgUtility - *utilityAvg);
   }
 }
-
+#endif
 
 void Search::downweightBadChildrenAndNormalizeWeight(
   int numChildren,
@@ -436,7 +488,12 @@ void Search::downweightBadChildrenAndNormalizeWeight(
   if(numChildren <= 0 || currentTotalWeight <= 0.0)
     return;
 
-  if(searchParams.valueWeightExponent == 0 || mirroringPla != C_EMPTY) {
+  double exponent = searchParams.valueWeightExponent;
+#ifndef KATAHEX
+  if(mirroringPla != C_EMPTY)
+    exponent = 0;
+#endif
+  if(exponent == 0) {
     for(int i = 0; i<numChildren; i++) {
       if(statsBuf[i].weightAdjusted < amountToPrune) {
         currentTotalWeight -= statsBuf[i].weightAdjusted;
@@ -505,7 +562,7 @@ void Search::downweightBadChildrenAndNormalizeWeight(
     double z = (statsBuf[i].selfUtility - simpleValue) / stdevs[i];
     //Also just for numeric sanity, make sure everything has some tiny minimum value.
     double p = valueWeightDistribution->getCdf(z) + 0.0001;
-    statsBuf[i].weightAdjusted *= pow(p, searchParams.valueWeightExponent);
+    statsBuf[i].weightAdjusted *= pow(p, exponent);
     totalNewUnnormWeight += statsBuf[i].weightAdjusted;
   }
 

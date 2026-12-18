@@ -25,6 +25,28 @@ def pad_global_targets_nc(globalTargetsNC: np.ndarray) -> np.ndarray:
     padded[:, :num_channels] = globalTargetsNC
     return padded
 
+def select_rank_rows(arr, batch_size, world_size, rank):
+    """Keep whole batches for one rank before unpacking bits or expanding dtypes."""
+    steps = arr.shape[0] // (batch_size * world_size)
+    used = steps * world_size * batch_size
+    rest = arr.shape[1:]
+    batches = arr[:used].reshape(steps, world_size, batch_size, *rest)
+    return batches[:, rank].reshape(steps * batch_size, *rest)
+
+
+def unpack_binary_inputs(binaryInputNCHWPacked, pos_len, num_bin_features):
+    binaryInputNCHW = np.unpackbits(binaryInputNCHWPacked,axis=2)
+    assert len(binaryInputNCHW.shape) == 3
+    assert binaryInputNCHW.shape[2] == ((pos_len * pos_len + 7) // 8) * 8
+    binaryInputNCHW = binaryInputNCHW[:,:,:pos_len*pos_len]
+    binaryInputNCHW = np.reshape(binaryInputNCHW, (
+        binaryInputNCHW.shape[0], binaryInputNCHW.shape[1], pos_len, pos_len
+    )).astype(np.float32)
+
+    assert binaryInputNCHW.shape[1] == num_bin_features
+    return binaryInputNCHW
+
+
 def read_npz_training_data(
     npz_files,
     batch_size: int,
@@ -53,48 +75,26 @@ def read_npz_training_data(
         # expensive unpackbits + float32 expansion runs on 1/world_size of the
         # data rather than the whole shard in every rank.
         with np.load(npz_file) as npz:
-            num_samples = npz["globalInputNC"].shape[0]
-            num_whole_steps = num_samples // (batch_size * world_size)
-            used = num_whole_steps * world_size * batch_size
+            def rows(key):
+                return select_rank_rows(npz[key], batch_size, world_size, rank)
 
-            def select_rank_rows(arr):
-                # Keep only the rows this rank will consume:
-                # reshape the used prefix to (steps, world_size, batch, ...) and
-                # take this rank's slice. For world_size>1 the trailing reshape
-                # forces a compact 1/world_size-size copy and lets the full
-                # decompressed array be freed immediately.
-                # Drop any trailing suffix that doesn't match the overall world batch size.
-                arr = arr[:used]
-                rest = arr.shape[1:]
-                arr = arr.reshape(num_whole_steps, world_size, batch_size, *rest)
-                arr = arr[:, rank]
-                return arr.reshape(num_whole_steps * batch_size, *rest)
-
-            binaryInputNCHWPacked = select_rank_rows(npz["binaryInputNCHWPacked"])
-            globalInputNC = select_rank_rows(npz["globalInputNC"])
-            policyTargetsNCMove = select_rank_rows(npz["policyTargetsNCMove"]).astype(np.float32)
-            globalTargetsNC = pad_global_targets_nc(select_rank_rows(npz["globalTargetsNC"]))
-            scoreDistrN = select_rank_rows(npz["scoreDistrN"]).astype(np.float32)
-            valueTargetsNCHW = select_rank_rows(npz["valueTargetsNCHW"]).astype(np.float32)
+            binaryInputNCHWPacked = rows("binaryInputNCHWPacked")
+            globalInputNC = rows("globalInputNC")
+            policyTargetsNCMove = rows("policyTargetsNCMove").astype(np.float32)
+            globalTargetsNC = pad_global_targets_nc(rows("globalTargetsNC"))
+            scoreDistrN = rows("scoreDistrN").astype(np.float32)
+            valueTargetsNCHW = rows("valueTargetsNCHW").astype(np.float32)
             if include_meta:
-                metadataInputNC = select_rank_rows(npz["metadataInputNC"]).astype(np.float32)
+                metadataInputNC = rows("metadataInputNC").astype(np.float32)
             else:
                 metadataInputNC = None
             if include_qvalues:
-                qValueTargetsNCMove = select_rank_rows(npz["qValueTargetsNCMove"]).astype(np.float32)
+                qValueTargetsNCMove = rows("qValueTargetsNCMove").astype(np.float32)
             else:
                 qValueTargetsNCMove = None
         del npz
 
-        binaryInputNCHW = np.unpackbits(binaryInputNCHWPacked,axis=2)
-        assert len(binaryInputNCHW.shape) == 3
-        assert binaryInputNCHW.shape[2] == ((pos_len * pos_len + 7) // 8) * 8
-        binaryInputNCHW = binaryInputNCHW[:,:,:pos_len*pos_len]
-        binaryInputNCHW = np.reshape(binaryInputNCHW, (
-            binaryInputNCHW.shape[0], binaryInputNCHW.shape[1], pos_len, pos_len
-        )).astype(np.float32)
-
-        assert binaryInputNCHW.shape[1] == num_bin_features
+        binaryInputNCHW = unpack_binary_inputs(binaryInputNCHWPacked, pos_len, num_bin_features)
         assert globalInputNC.shape[1] == num_global_features
         return (npz_file, binaryInputNCHW, globalInputNC, policyTargetsNCMove, globalTargetsNC, scoreDistrN, valueTargetsNCHW, metadataInputNC, qValueTargetsNCMove)
 
@@ -183,11 +183,15 @@ def read_npz_training_data(
 
 
 def apply_symmetry_policy(tensor, symm, pos_len):
-    """Same as apply_symmetry but also handles the pass index"""
+    return transform_policy(tensor, pos_len, lambda points: apply_symmetry(points, symm))
+
+
+def transform_policy(tensor, pos_len, transform):
+    """Transform the spatial policy channels, keeping pass at the end."""
     batch_size = tensor.shape[0]
     channels = tensor.shape[1]
     tensor_without_pass = tensor[:,:,:-1].view((batch_size, channels, pos_len, pos_len))
-    tensor_transformed = apply_symmetry(tensor_without_pass, symm)
+    tensor_transformed = transform(tensor_without_pass)
     return torch.cat((
         tensor_transformed.reshape(batch_size, channels, pos_len*pos_len),
         tensor[:,:,-1:]

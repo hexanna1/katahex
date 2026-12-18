@@ -124,11 +124,11 @@ void customCudaApplyRoPEQKLearnableRecompute(
 //mask (can be null) is [batchSize, seqLen].
 void customCudaFlashAttention(
   const float* Q, const float* K, const float* V, const float* mask, float* output,
-  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int vHeadDim, cudaStream_t stream
+  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int vHeadDim, const float* graphBias, cudaStream_t stream
 );
 void customCudaFlashAttention(
   const half* Q, const half* K, const half* V, const half* mask, half* output,
-  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int vHeadDim, cudaStream_t stream
+  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int vHeadDim, const float* graphBias, cudaStream_t stream
 );
 //Whether customCudaFlashAttention is instantiated for these head dims.
 bool customCudaFlashAttentionSupportsShape(int qHeadDim, int vHeadDim);

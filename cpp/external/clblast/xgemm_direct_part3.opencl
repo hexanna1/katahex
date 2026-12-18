@@ -28,7 +28,11 @@ INLINE_FUNC void XgemmDirect(const int kSizeM, const int kSizeN, const int kSize
                              __global realstore* cgm, const int c_offset, const int c_ld,
                              LOCAL_PTR real* alm, LOCAL_PTR real* blm,
                              const int a_transpose, const int b_transpose, const int c_transpose,
-                             const int a_conjugate, const int b_conjugate) {
+                             const int a_conjugate, const int b_conjugate
+#ifdef TRANSFORMER_PROJECTION
+                             , const TransformerProjection projection
+#endif
+                             ) {
   const real alpha = GetRealArg(arg_alpha);
   const real beta = GetRealArg(arg_beta);
 
@@ -130,6 +134,9 @@ INLINE_FUNC void XgemmDirect(const int kSizeM, const int kSizeN, const int kSize
       }
     }
 
+#ifdef TRANSFORMER_PROJECTION
+    StoreTransformerProjection(cgm, cpd, idm, idn, kSizeM, kSizeN, c_ld, c_offset, projection);
+#else
     // Stores a tile of results and performs the multiplication with alpha and beta
     #pragma unroll
     for (int _ni = 0; _ni < NWID; _ni += 1) {
@@ -139,6 +146,7 @@ INLINE_FUNC void XgemmDirect(const int kSizeM, const int kSizeN, const int kSize
                            alpha, beta, c_ld, c_offset, c_transpose);
       }
     }
+#endif
   }
 
   // Simple but slower version for the parts on the edge (incomplete tiles in M and N-dimensions)
@@ -205,6 +213,9 @@ INLINE_FUNC void XgemmDirect(const int kSizeM, const int kSizeN, const int kSize
       }
     }
 
+#ifdef TRANSFORMER_PROJECTION
+    StoreTransformerProjection(cgm, cpd, idm, idn, kSizeM, kSizeN, c_ld, c_offset, projection);
+#else
     // Stores a tile of results and performs the multiplication with alpha and beta
     #pragma unroll
     for (int _ni = 0; _ni < NWID; _ni += 1) {
@@ -214,6 +225,7 @@ INLINE_FUNC void XgemmDirect(const int kSizeM, const int kSizeN, const int kSize
                             alpha, beta, c_ld, c_offset, c_transpose);
       }
     }
+#endif
   }
 }
 

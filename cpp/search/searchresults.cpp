@@ -77,7 +77,13 @@ bool Search::getPlaySelectionValues(
   const float* policyProbs = nnOutput != NULL ? nnOutput->getPolicyProbsMaybeNoised() : NULL;
 
   double totalChildWeight = 0.0;
+#ifdef KATAHEX
+  if(nnOutput == nullptr)
+    return false;
+  const bool suppressPass = false;
+#else
   const bool suppressPass = shouldSuppressPass(&node);
+#endif
 
   //Store up basic weights
   ConstSearchNodeChildrenReference children = node.getChildren();
@@ -160,15 +166,21 @@ bool Search::getPlaySelectionValues(
     double exploreScaling = getExploreScaling(totalChildWeight, parentUtilityStdevFactor);
 
     testAssert(nnOutput != NULL);
+#ifndef KATAHEX
     const bool countEdgeVisit = true;
+#endif
     double bestChildExploreSelectionValue = getExploreSelectionValueOfChild(
       node,policyProbs,bestChild,
       bestMoveLoc,
       exploreScaling,
       totalChildWeight,bestChildEdgeVisits,fpuValue,
       parentUtility,parentWeightPerVisit,
+#ifdef KATAHEX
+      isDuringSearch,nonLCBBestChildWeight,
+#else
       isDuringSearch,false,nonLCBBestChildWeight,
       countEdgeVisit,
+#endif
       NULL
     );
 
@@ -327,6 +339,7 @@ bool Search::getPlaySelectionValues(
     }
   }
 
+#ifndef KATAHEX
   // Average in human policy
   if(humanEvaluator != NULL &&
      (searchParams.humanSLProfile.initialized || !humanEvaluator->requiresSGFMetadata()) &&
@@ -428,6 +441,7 @@ bool Search::getPlaySelectionValues(
       }
     }
   }
+#endif
 
   maxValue = 0.0;
   for(int i = 0; i<numChildren; i++) {
@@ -484,6 +498,7 @@ bool Search::getNodeRawNNValues(const SearchNode& node, ReportedSearchValues& va
   values.lossValue = nnOutput->whiteLossProb;
   values.noResultValue = nnOutput->whiteNoResultProb;
 
+#ifndef KATAHEX
   double scoreMean = nnOutput->whiteScoreMean;
   double scoreMeanSq = nnOutput->whiteScoreMeanSq;
   double scoreStdev = ScoreValue::getScoreStdev(scoreMean,scoreMeanSq);
@@ -493,6 +508,7 @@ bool Search::getNodeRawNNValues(const SearchNode& node, ReportedSearchValues& va
   values.expectedScore = scoreMean;
   values.expectedScoreStdev = scoreStdev;
   values.lead = nnOutput->whiteLead;
+#endif
 
   //Sanity check
   testAssert(values.winValue >= 0.0);
@@ -519,9 +535,11 @@ bool Search::getNodeValues(const SearchNode* node, ReportedSearchValues& values)
   double weightSum = node->stats.weightSum.load(std::memory_order_acquire);
   double winLossValueAvg = node->stats.winLossValueAvg.load(std::memory_order_acquire);
   double noResultValueAvg = node->stats.noResultValueAvg.load(std::memory_order_acquire);
+#ifndef KATAHEX
   double scoreMeanAvg = node->stats.scoreMeanAvg.load(std::memory_order_acquire);
   double scoreMeanSqAvg = node->stats.scoreMeanSqAvg.load(std::memory_order_acquire);
   double leadAvg = node->stats.leadAvg.load(std::memory_order_acquire);
+#endif
   double utilityAvg = node->stats.utilityAvg.load(std::memory_order_acquire);
 
   if(weightSum <= 0.0)
@@ -540,9 +558,11 @@ bool Search::getNodeValues(const SearchNode* node, ReportedSearchValues& values)
     *this,
     winLossValueAvg,
     noResultValueAvg,
+#ifndef KATAHEX
     scoreMeanAvg,
     scoreMeanSqAvg,
     leadAvg,
+#endif
     utilityAvg,
     weightSum,
     visits
@@ -550,6 +570,7 @@ bool Search::getNodeValues(const SearchNode* node, ReportedSearchValues& values)
   return true;
 }
 
+#ifndef KATAHEX
 const SearchNode* Search::getRootNode() const {
   return rootNode;
 }
@@ -569,6 +590,7 @@ const SearchNode* Search::getChildForMove(const SearchNode* node, Loc moveLoc) c
   }
   return NULL;
 }
+#endif
 
 Loc Search::getChosenMoveLoc() {
   if(rootNode == NULL)
@@ -694,6 +716,7 @@ bool Search::getPolicySurpriseAndEntropy(double& surpriseRet, double& searchEntr
   return true;
 }
 
+#ifndef KATAHEX
 void Search::printRootOwnershipMap(ostream& out, Player perspective) const {
   if(rootNode == NULL)
     return;
@@ -769,6 +792,7 @@ void Search::printRootEndingScoreValueBonus(ostream& out) const {
     out << endl;
   }
 }
+#endif
 
 void Search::appendPV(
   vector<Loc>& buf,
@@ -796,7 +820,11 @@ void Search::appendPVForMove(
     return;
 
   for(int depth = 0; depth < maxDepth; depth++) {
+#ifdef KATAHEX
+    const bool allowDirectPolicyMoves = false;
+#else
     const bool allowDirectPolicyMoves = true;
+#endif
     bool success = getPlaySelectionValues(*node, scratchLocs, scratchValues, NULL, 1.0, allowDirectPolicyMoves);
     if(!success)
       return;
@@ -880,12 +908,62 @@ void Search::printPV(ostream& out, const vector<Loc>& buf) const {
   }
 }
 
+static constexpr int OUTPUT_PRECISION = 8;
+
+static json analysisPolicy(const float* policyProbs, const Board& board, int nnXLen, int nnYLen) {
+  json policy = json::array();
+  for(int y = 0; y < board.y_size; y++) {
+    for(int x = 0; x < board.x_size; x++) {
+      int pos = NNPos::xyToPos(x, y, nnXLen);
+      policy.push_back(Global::roundDynamic(policyProbs[pos],OUTPUT_PRECISION));
+    }
+  }
+
+  int passPos = NNPos::locToPos(Board::PASS_LOC, board.x_size, nnXLen, nnYLen);
+  policy.push_back(Global::roundDynamic(policyProbs[passPos],OUTPUT_PRECISION));
+  return policy;
+}
+
+static json analysisMoveInfo(const Search* search, const AnalysisData& data, const Board& board, Player rootPla, bool flip) {
+  double winrate = 0.5 * (1.0 + data.winLossValue);
+  double utility = data.utility;
+  double lcb = PlayUtils::getHackedLCBForWinrate(search, data, rootPla);
+  double utilityLcb = data.lcb;
+  if(flip) {
+    winrate = 1.0 - winrate;
+    lcb = 1.0 - lcb;
+    utility = -utility;
+    utilityLcb = -utilityLcb;
+  }
+
+  json moveInfo;
+  moveInfo["move"] = Location::toString(data.move, board);
+  moveInfo["utility"] = Global::roundDynamic(utility,OUTPUT_PRECISION);
+  moveInfo["winrate"] = Global::roundDynamic(winrate,OUTPUT_PRECISION);
+  moveInfo["prior"] = Global::roundDynamic(data.policyPrior,OUTPUT_PRECISION);
+  moveInfo["lcb"] = Global::roundDynamic(lcb,OUTPUT_PRECISION);
+  moveInfo["utilityLcb"] = Global::roundDynamic(utilityLcb,OUTPUT_PRECISION);
+  moveInfo["order"] = data.order;
+  if(data.isSymmetryOf != Board::NULL_LOC)
+    moveInfo["isSymmetryOf"] = Location::toString(data.isSymmetryOf, board);
+  return moveInfo;
+}
+
 //Child should NOT be locked.
 AnalysisData Search::getAnalysisDataOfSingleChild(
   const SearchNode* child, int64_t edgeVisits, vector<Loc>& scratchLocs, vector<double>& scratchValues,
   Loc move, double policyProb, double fpuValue, double parentUtility, double parentWinLossValue,
+#ifdef KATAHEX
+  int maxPVDepth
+#else
   double parentScoreMean, double parentScoreStdev, double parentLead, int maxPVDepth
+#endif
 ) const {
+#ifdef KATAHEX
+  const NodeStats stats = child != nullptr ? NodeStats(child->stats) : NodeStats();
+  const int64_t childVisits = stats.visits;
+  const double childWeightSum = stats.weightSum;
+#else
   int64_t childVisits = 0;
   double winLossValueAvg = 0.0;
   double noResultValueAvg = 0.0;
@@ -911,14 +989,21 @@ AnalysisData Search::getAnalysisDataOfSingleChild(
     weightSqSum = child->stats.getChildWeightSq(edgeVisits,childVisits);
     childWeightSum = child->stats.weightSum.load(std::memory_order_acquire);
   }
+#endif
 
   AnalysisData data;
   data.move = move;
   data.numVisits = edgeVisits;
+  data.childVisits = childVisits;
+  data.childWeightSum = childWeightSum;
   if(childVisits <= 0 || childWeightSum <= 1e-30) {
     data.utility = fpuValue;
+#ifdef KATAHEX
+    data.resultUtility = fpuValue;
+#else
     data.scoreUtility = getScoreUtility(parentScoreMean,parentScoreMean*parentScoreMean+parentScoreStdev*parentScoreStdev);
     data.resultUtility = fpuValue - data.scoreUtility;
+#endif
     data.winLossValue = searchParams.winLossUtilityFactor == 1.0 ? parentWinLossValue + (fpuValue - parentUtility) : 0.0;
     data.noResultValue = 0.0;
     // Make sure winloss values due to FPU don't go out of bounds for purposes of reporting to UI
@@ -926,18 +1011,30 @@ AnalysisData Search::getAnalysisDataOfSingleChild(
       data.winLossValue = -1.0;
     if(data.winLossValue > 1.0)
       data.winLossValue = 1.0;
+#ifndef KATAHEX
     data.scoreMean = parentScoreMean;
     data.scoreStdev = parentScoreStdev;
     data.lead = parentLead;
+#endif
     data.ess = 0.0;
     data.weightSum = 0.0;
     data.weightSqSum = 0.0;
     data.utilitySqAvg = data.utility * data.utility;
+#ifndef KATAHEX
     data.scoreMeanSqAvg = parentScoreMean * parentScoreMean + parentScoreStdev * parentScoreStdev;
-    data.childVisits = childVisits;
-    data.childWeightSum = childWeightSum;
+#endif
   }
   else {
+#ifdef KATAHEX
+    data.utility = stats.utilityAvg;
+    data.resultUtility = getResultUtility(stats.winLossValueAvg, stats.noResultValueAvg);
+    data.winLossValue = stats.winLossValueAvg;
+    data.noResultValue = stats.noResultValueAvg;
+    data.ess = stats.weightSqSum > 1e-60 ? stats.weightSum * stats.weightSum / stats.weightSqSum : 0.0;
+    data.weightSum = stats.getChildWeight(edgeVisits);
+    data.weightSqSum = NodeStats::childWeightSq(edgeVisits,stats.visits,stats.weightSqSum);
+    data.utilitySqAvg = stats.utilitySqAvg;
+#else
     data.utility = utilityAvg;
     data.resultUtility = getResultUtility(winLossValueAvg, noResultValueAvg);
     data.scoreUtility = getScoreUtility(scoreMeanAvg, scoreMeanSqAvg);
@@ -951,8 +1048,7 @@ AnalysisData Search::getAnalysisDataOfSingleChild(
     data.weightSqSum = weightSqSum;
     data.utilitySqAvg = utilitySqAvg;
     data.scoreMeanSqAvg = scoreMeanSqAvg;
-    data.childVisits = childVisits;
-    data.childWeightSum = childWeightSum;
+#endif
   }
 
   data.policyPrior = policyProb;
@@ -1054,21 +1150,27 @@ void Search::getAnalysisData(
   }
 
   double parentWinLossValue;
+#ifndef KATAHEX
   double parentScoreMean;
   double parentScoreStdev;
   double parentLead;
+#endif
   {
     double weightSum = node.stats.weightSum.load(std::memory_order_acquire);
     double winLossValueAvg = node.stats.winLossValueAvg.load(std::memory_order_acquire);
+#ifndef KATAHEX
     double scoreMeanAvg = node.stats.scoreMeanAvg.load(std::memory_order_acquire);
     double scoreMeanSqAvg = node.stats.scoreMeanSqAvg.load(std::memory_order_acquire);
     double leadAvg = node.stats.leadAvg.load(std::memory_order_acquire);
+#endif
     assert(weightSum > 0.0);
 
     parentWinLossValue = winLossValueAvg;
+#ifndef KATAHEX
     parentScoreMean = scoreMeanAvg;
     parentScoreStdev = ScoreValue::getScoreStdev(parentScoreMean,scoreMeanSqAvg);
     parentLead = leadAvg;
+#endif
   }
 
   double parentUtility;
@@ -1088,9 +1190,19 @@ void Search::getAnalysisData(
     double policyProb = policyProbs[getPos(moveLoc)];
     AnalysisData data = getAnalysisDataOfSingleChild(
       child, edgeVisits, scratchLocs, scratchValues, moveLoc, policyProb, fpuValue, parentUtility, parentWinLossValue,
+#ifdef KATAHEX
+      maxPVDepth
+#else
       parentScoreMean, parentScoreStdev, parentLead, maxPVDepth
+#endif
     );
     data.playSelectionValue = playSelectionValues[i];
+#ifdef KATAHEX
+    // A focused child can have evidence before this edge has any weight.
+    // Use it for reporting only, after computing ordinary move selection.
+    if(edgeVisits == 0 && data.childVisits > 0)
+      getSelfUtilityLCBAndRadius(node,child,data.childVisits,moveLoc,lcbBuf[i],radiusBuf[i]);
+#endif
     //Make sure data.lcb is from white's perspective, for consistency with everything else
     //In lcbBuf, it's from self perspective, unlike values at nodes.
     data.lcb = node.nextPla == P_BLACK ? -lcbBuf[i] : lcbBuf[i];
@@ -1157,7 +1269,11 @@ void Search::getAnalysisData(
       Loc bestMove = NNPos::posToLoc(bestPos,rootBoard.x_size,rootBoard.y_size,nnXLen,nnYLen);
       AnalysisData data = getAnalysisDataOfSingleChild(
         NULL, 0, scratchLocs, scratchValues, bestMove, bestPolicy, fpuValue, parentUtility, parentWinLossValue,
+#ifdef KATAHEX
+        maxPVDepth
+#else
         parentScoreMean, parentScoreStdev, parentLead, maxPVDepth
+#endif
       );
       buf.push_back(data);
     }
@@ -1223,15 +1339,21 @@ void Search::printTree(ostream& out, const SearchNode* node, const PrintTreeOpti
     double fpuValue = 0;
     double parentUtility = 0;
     double parentWinLossValue = 0;
+#ifndef KATAHEX
     double parentScoreMean = 0;
     double parentScoreStdev = 0;
     double parentLead = 0;
+#endif
     //Since we don't have an edge from another parent we are following, we just use the visits on the node itself as the edge visits.
     int64_t edgeVisits = node->stats.visits.load(std::memory_order_acquire);
     data = getAnalysisDataOfSingleChild(
       node, edgeVisits, scratchLocs, scratchValues,
       Board::NULL_LOC, policyProb, fpuValue, parentUtility, parentWinLossValue,
+#ifdef KATAHEX
+      options.maxPVDepth_
+#else
       parentScoreMean, parentScoreStdev, parentLead, options.maxPVDepth_
+#endif
     );
     data.weightFactor = NAN;
   }
@@ -1263,17 +1385,23 @@ void Search::printTreeHelper(
 
     out << ": ";
 
+#ifdef KATAHEX
+    if(data.numVisits > 0) {
+#else
     if(data.childVisits > 0) {
+#endif
       sprintf(buf,"T %6.2fc ",(perspectiveFactor * data.utility * 100.0));
       out << buf;
       sprintf(buf,"W %6.2fc ",(perspectiveFactor * data.resultUtility * 100.0));
       out << buf;
+#ifndef KATAHEX
       sprintf(buf,"S %6.2fc (%+5.1f L %+5.1f) ",
               perspectiveFactor * data.scoreUtility * 100.0,
               perspectiveFactor * data.scoreMean,
               perspectiveFactor * data.lead
       );
       out << buf;
+#endif
     }
 
     // bool hasNNValue = false;
@@ -1315,19 +1443,29 @@ void Search::printTreeHelper(
     }
 
     if(options.printSqs_) {
+#ifdef KATAHEX
+      sprintf(buf,"USQ %7.5f W %6.2f WSQ %8.2f ", data.utilitySqAvg, data.weightSum, data.weightSqSum);
+#else
       sprintf(buf,"SMSQ %5.1f USQ %7.5f W %6.2f WSQ %8.2f ", data.scoreMeanSqAvg, data.utilitySqAvg, data.weightSum, data.weightSqSum);
+#endif
       out << buf;
     }
 
+#ifndef KATAHEX
     if(options.printAvgShorttermError_) {
       std::pair<double,double> wlAndScoreError = getShallowAverageShorttermWLAndScoreError(&node);
       sprintf(buf,"STWL %6.2fc STS %5.1f ", wlAndScoreError.first * 100.0, wlAndScoreError.second);
       out << buf;
     }
+#endif
 
+#ifdef KATAHEX
+    sprintf(buf,"N %7" PRIu64 "  --  ", data.numVisits);
+#else
     // Using child visits here instead of edge visits because edge visits is at least
     // semi-reflected in WF and PSV.
     sprintf(buf,"N %7" PRIu64 "  --  ", data.childVisits);
+#endif
     out << buf;
 
     printPV(out, data.pv);
@@ -1414,6 +1552,7 @@ void Search::printTreeHelper(
 }
 
 
+#ifndef KATAHEX
 std::pair<double,double> Search::getShallowAverageShorttermWLAndScoreError(const SearchNode* node) const {
   if(node == NULL)
     node = rootNode;
@@ -2010,10 +2149,15 @@ std::pair<std::vector<double>,std::vector<double>> Search::getAverageAndStandard
   return std::make_pair(ownershipToOutput, ownershipStdevToOutput);
 }
 
+#endif
 
 bool Search::getAnalysisJson(
   const Player perspective,
   int analysisPVLen,
+#ifdef KATAHEX
+  bool includePolicy,
+  bool includePVVisits,
+#else
   bool preventEncore,
   bool includePolicy,
   bool includeOwnership,
@@ -2022,49 +2166,49 @@ bool Search::getAnalysisJson(
   bool includeMovesOwnershipStdev,
   bool includePVVisits,
   bool includeNoResultValue,
+#endif
   json& ret
 ) const {
   vector<AnalysisData> buf;
   static constexpr int minMoves = 0;
-  static constexpr int OUTPUT_PRECISION = 8;
 
   const Board& board = rootBoard;
-  const BoardHistory& hist = rootHistory;
   bool duplicateForSymmetries = true;
   getAnalysisData(buf, minMoves, false, analysisPVLen, duplicateForSymmetries);
 
+#ifndef KATAHEX
+  const BoardHistory& hist = rootHistory;
   const NNOutput* nnOutput = NULL;
   const NNOutput* humanOutput = NULL;
   if(rootNode != NULL) {
     nnOutput = rootNode->getNNOutput();
     humanOutput = rootNode->getHumanOutput();
   }
+#endif
+
+  const bool flip = perspective == P_BLACK || (perspective != P_BLACK && perspective != P_WHITE && rootPla == P_BLACK);
 
   // Stats for all the individual moves
   json moveInfos = json::array();
   for(int i = 0; i < buf.size(); i++) {
     const AnalysisData& data = buf[i];
-    double winrate = 0.5 * (1.0 + data.winLossValue);
-    double utility = data.utility;
-    double lcb = PlayUtils::getHackedLCBForWinrate(this, data, rootPla);
-    double utilityLcb = data.lcb;
+    json moveInfo = analysisMoveInfo(this,data,board,rootPla,flip);
+#ifdef KATAHEX
+    moveInfo["visits"] = data.numVisits;
+    moveInfo["weight"] = data.weightSum;
+    moveInfo["childVisits"] = data.childVisits;
+    moveInfo["childWeight"] = data.childWeightSum;
+    moveInfo["playSelectionValue"] = data.playSelectionValue;
+    moveInfo["drawrate"] = Global::roundDynamic(data.noResultValue,OUTPUT_PRECISION);
+#else
     double scoreMean = data.scoreMean;
     double lead = data.lead;
-    if(perspective == P_BLACK || (perspective != P_BLACK && perspective != P_WHITE && rootPla == P_BLACK)) {
-      winrate = 1.0 - winrate;
-      lcb = 1.0 - lcb;
-      utility = -utility;
+    if(flip) {
       scoreMean = -scoreMean;
       lead = -lead;
-      utilityLcb = -utilityLcb;
     }
-
-    json moveInfo;
-    moveInfo["move"] = Location::toString(data.move, board);
     moveInfo["visits"] = data.childVisits;
     moveInfo["weight"] = Global::roundDynamic(data.childWeightSum,OUTPUT_PRECISION);
-    moveInfo["utility"] = Global::roundDynamic(utility,OUTPUT_PRECISION);
-    moveInfo["winrate"] = Global::roundDynamic(winrate,OUTPUT_PRECISION);
     // We report lead for scoreMean here so that a bunch of legacy tools that use KataGo use lead instead, which
     // is usually a better field for user applications. We report scoreMean instead as scoreSelfplay
     moveInfo["scoreMean"] = Global::roundDynamic(lead,OUTPUT_PRECISION);
@@ -2073,21 +2217,20 @@ bool Search::getAnalysisJson(
     moveInfo["scoreStdev"] = Global::roundDynamic(data.scoreStdev,OUTPUT_PRECISION);
     if(includeNoResultValue)
       moveInfo["noResultValue"] = Global::roundDynamic(data.noResultValue,OUTPUT_PRECISION);
-    moveInfo["prior"] = Global::roundDynamic(data.policyPrior,OUTPUT_PRECISION);
     if(humanOutput != NULL)
       moveInfo["humanPrior"] = Global::roundDynamic(std::max(0.0,(double)humanOutput->policyProbs[getPos(data.move)]),OUTPUT_PRECISION);
-    moveInfo["lcb"] = Global::roundDynamic(lcb,OUTPUT_PRECISION);
-    moveInfo["utilityLcb"] = Global::roundDynamic(utilityLcb,OUTPUT_PRECISION);
-    moveInfo["order"] = data.order;
-    if(data.isSymmetryOf != Board::NULL_LOC)
-      moveInfo["isSymmetryOf"] = Location::toString(data.isSymmetryOf, board);
     moveInfo["edgeVisits"] = data.numVisits;
     moveInfo["edgeWeight"] = Global::roundDynamic(data.weightSum,OUTPUT_PRECISION);
     moveInfo["playSelectionValue"] = Global::roundDynamic(data.playSelectionValue,OUTPUT_PRECISION);
+#endif
 
     json pv = json::array();
+#ifdef KATAHEX
+    int pvLen = (int)data.pv.size();
+#else
     int pvLen =
       (preventEncore && data.pvContainsPass()) ? data.getPVLenUpToPhaseEnd(board, hist, rootPla) : (int)data.pv.size();
+#endif
     for(int j = 0; j < pvLen; j++)
       pv.push_back(Location::toString(data.pv[j], board));
     moveInfo["pv"] = pv;
@@ -2106,6 +2249,7 @@ bool Search::getAnalysisJson(
       moveInfo["pvEdgeVisits"] = pvEdgeVisits;
     }
 
+#ifndef KATAHEX
     if(includeMovesOwnership && includeMovesOwnershipStdev) {
       std::pair<std::vector<double>,std::vector<double>> ownershipAndStdev = getAverageAndStandardDeviationTreeOwnership(perspective, data.node, data.symmetry);
       moveInfo["ownership"] = json(ownershipAndStdev.first);
@@ -2118,6 +2262,7 @@ bool Search::getAnalysisJson(
     else if(includeMovesOwnership) {
       moveInfo["ownership"] = json(getAverageTreeOwnership(perspective, data.node, data.symmetry));
     }
+#endif
 
     moveInfos.push_back(moveInfo);
   }
@@ -2130,32 +2275,52 @@ bool Search::getAnalysisJson(
     if(!suc)
       return false;
 
+    json rootInfo;
+    rootInfo["visits"] = rootVals.visits;
+    rootInfo["weight"] = rootVals.weight;
+#ifdef KATAHEX
+    double winrate = 0.5 * (1.0 + rootVals.winLossValue);
+    double utility = rootVals.utility;
+
+    if(flip) {
+      winrate = 1.0 - winrate;
+      utility = -utility;
+    }
+
+    rootInfo["winrate"] = Global::roundDynamic(winrate,OUTPUT_PRECISION);
+    rootInfo["utility"] = Global::roundDynamic(utility,OUTPUT_PRECISION);
+
+    const NNOutput* nnOutput = rootNode != NULL ? rootNode->getNNOutput() : NULL;
+#else
     double winloss = rootVals.winLossValue;
     double scoreMean = rootVals.expectedScore;
     double lead = rootVals.lead;
     double utility = rootVals.utility;
-    double flipFactor = (perspective == P_BLACK || (perspective != P_BLACK && perspective != P_WHITE && rootPla == P_BLACK)) ? -1.0 : 1.0;
+    double flipFactor = flip ? -1.0 : 1.0;
 
-    json rootInfo;
-    rootInfo["visits"] = rootVals.visits;
-    rootInfo["weight"] = rootVals.weight;
     rootInfo["winrate"] = Global::roundDynamic(0.5 + 0.5*winloss*flipFactor,OUTPUT_PRECISION);
     rootInfo["scoreSelfplay"] = Global::roundDynamic(scoreMean*flipFactor,OUTPUT_PRECISION);
     rootInfo["scoreLead"] = Global::roundDynamic(lead*flipFactor,OUTPUT_PRECISION);
     rootInfo["scoreStdev"] = Global::roundDynamic(rootVals.expectedScoreStdev,OUTPUT_PRECISION);
     rootInfo["utility"] = Global::roundDynamic(utility*flipFactor,OUTPUT_PRECISION);
 
+#endif
     if(nnOutput != NULL) {
+#ifndef KATAHEX
       rootInfo["rawWinrate"] = Global::roundDynamic(0.5 + 0.5*(nnOutput->whiteWinProb - nnOutput->whiteLossProb)*flipFactor,OUTPUT_PRECISION);
       rootInfo["rawLead"] = Global::roundDynamic(nnOutput->whiteLead*flipFactor,OUTPUT_PRECISION);
       rootInfo["rawScoreSelfplay"] = Global::roundDynamic(nnOutput->whiteScoreMean*flipFactor,OUTPUT_PRECISION);
       double wsm = nnOutput->whiteScoreMean;
       rootInfo["rawScoreSelfplayStdev"] = Global::roundDynamic(sqrt(std::max(0.0, nnOutput->whiteScoreMeanSq - wsm*wsm)),OUTPUT_PRECISION);
       rootInfo["rawNoResultProb"] = Global::roundDynamic(nnOutput->whiteNoResultProb,OUTPUT_PRECISION);
+#endif
       rootInfo["rawStWrError"] = Global::roundDynamic(nnOutput->shorttermWinlossError * 0.5,OUTPUT_PRECISION);
+#ifndef KATAHEX
       rootInfo["rawStScoreError"] = Global::roundDynamic(nnOutput->shorttermScoreError,OUTPUT_PRECISION);
+#endif
       rootInfo["rawVarTimeLeft"] = Global::roundDynamic(nnOutput->varTimeLeft,OUTPUT_PRECISION);
     }
+#ifndef KATAHEX
     if(humanOutput != NULL) {
       rootInfo["humanWinrate"] = Global::roundDynamic(0.5 + 0.5*(humanOutput->whiteWinProb - humanOutput->whiteLossProb)*flipFactor,OUTPUT_PRECISION);
       rootInfo["humanScoreMean"] = Global::roundDynamic(humanOutput->whiteScoreMean*flipFactor,OUTPUT_PRECISION);
@@ -2164,12 +2329,22 @@ bool Search::getAnalysisJson(
       rootInfo["humanStWrError"] = Global::roundDynamic(humanOutput->shorttermWinlossError * 0.5,OUTPUT_PRECISION);
       rootInfo["humanStScoreError"] = Global::roundDynamic(humanOutput->shorttermScoreError,OUTPUT_PRECISION);
     }
+#endif
 
     Hash128 thisHash;
     Hash128 symHash;
-    for(int symmetry = 0; symmetry < SymmetryHelpers::NUM_SYMMETRIES; symmetry++) {
+#ifdef KATAHEX
+    const int count = SymmetryHelpers::numSymmetries(board.shape);
+#else
+    const int count = SymmetryHelpers::NUM_SYMMETRIES;
+#endif
+    for(int symmetry = 0; symmetry < count; symmetry++) {
       Board symBoard = SymmetryHelpers::getSymBoard(board,symmetry);
+#ifdef KATAHEX
+      Hash128 hash = symBoard.getSitHash(rootPla);
+#else
       Hash128 hash = symBoard.getSitHashWithSimpleKo(rootPla);
+#endif
       if(symmetry == 0) {
         thisHash = hash;
         symHash = hash;
@@ -2193,34 +2368,18 @@ bool Search::getAnalysisJson(
       bool suc = getPolicy(policyProbs);
       if(!suc)
         return false;
-      json policy = json::array();
-      for(int y = 0; y < board.y_size; y++) {
-        for(int x = 0; x < board.x_size; x++) {
-          int pos = NNPos::xyToPos(x, y, nnXLen);
-          policy.push_back(Global::roundDynamic(policyProbs[pos],OUTPUT_PRECISION));
-        }
-      }
-
-      int passPos = NNPos::locToPos(Board::PASS_LOC, board.x_size, nnXLen, nnYLen);
-      policy.push_back(Global::roundDynamic(policyProbs[passPos],OUTPUT_PRECISION));
-      ret["policy"] = policy;
+      ret["policy"] = analysisPolicy(policyProbs,board,nnXLen,nnYLen);
     }
 
+#ifndef KATAHEX
     if(humanOutput != NULL) {
       const float* policyProbs = humanOutput->getPolicyProbsMaybeNoised();
-      json policy = json::array();
-      for(int y = 0; y < board.y_size; y++) {
-        for(int x = 0; x < board.x_size; x++) {
-          int pos = NNPos::xyToPos(x, y, nnXLen);
-          policy.push_back(Global::roundDynamic(policyProbs[pos],OUTPUT_PRECISION));
-        }
-      }
-      int passPos = NNPos::locToPos(Board::PASS_LOC, board.x_size, nnXLen, nnYLen);
-      policy.push_back(Global::roundDynamic(policyProbs[passPos],OUTPUT_PRECISION));
-      ret["humanPolicy"] = policy;
+      ret["humanPolicy"] = analysisPolicy(policyProbs,board,nnXLen,nnYLen);
     }
+#endif
   }
 
+#ifndef KATAHEX
   // Average tree ownership
   if(includeOwnership && includeOwnershipStdev) {
     int symmetry = 0;
@@ -2237,7 +2396,7 @@ bool Search::getAnalysisJson(
     int symmetry = 0;
     ret["ownership"] = json(getAverageTreeOwnership(perspective, rootNode, symmetry));
   }
-
+#endif
   return true;
 }
 
@@ -2270,9 +2429,11 @@ bool Search::getPrunedNodeValues(const SearchNode* nodePtr, ReportedSearchValues
 
   double winLossValueSum = 0.0;
   double noResultValueSum = 0.0;
+#ifndef KATAHEX
   double scoreMeanSum = 0.0;
   double scoreMeanSqSum = 0.0;
   double leadSum = 0.0;
+#endif
   double utilitySum = 0.0;
   double weightSum = 0.0;
   //playSelectionValues has one entry per child in the same order as children, but if the search is still running,
@@ -2291,9 +2452,11 @@ bool Search::getPrunedNodeValues(const SearchNode* nodePtr, ReportedSearchValues
     double weight = playSelectionValues[i];
     winLossValueSum += weight * stats.winLossValueAvg;
     noResultValueSum += weight * stats.noResultValueAvg;
+#ifndef KATAHEX
     scoreMeanSum += weight * stats.scoreMeanAvg;
     scoreMeanSqSum += weight * stats.scoreMeanSqAvg;
     leadSum += weight * stats.leadAvg;
+#endif
     utilitySum += weight * stats.utilityAvg;
     weightSum += weight;
   }
@@ -2307,19 +2470,25 @@ bool Search::getPrunedNodeValues(const SearchNode* nodePtr, ReportedSearchValues
     double winProb = (double)nnOutput->whiteWinProb;
     double lossProb = (double)nnOutput->whiteLossProb;
     double noResultProb = (double)nnOutput->whiteNoResultProb;
+#ifdef KATAHEX
+    double utility = getResultUtility(winProb-lossProb, noResultProb);
+#else
     double scoreMean = (double)nnOutput->whiteScoreMean;
     double scoreMeanSq = (double)nnOutput->whiteScoreMeanSq;
     double lead = (double)nnOutput->whiteLead;
     double utility =
       getResultUtility(winProb-lossProb, noResultProb)
       + getScoreUtility(scoreMean, scoreMeanSq);
+#endif
 
     double weight = computeWeightFromNNOutput(nnOutput);
     winLossValueSum += (winProb - lossProb) * weight;
     noResultValueSum += noResultProb * weight;
+#ifndef KATAHEX
     scoreMeanSum += scoreMean * weight;
     scoreMeanSqSum += scoreMeanSq * weight;
     leadSum += lead * weight;
+#endif
     utilitySum += utility * weight;
     weightSum += weight;
   }
@@ -2327,9 +2496,11 @@ bool Search::getPrunedNodeValues(const SearchNode* nodePtr, ReportedSearchValues
     *this,
     winLossValueSum / weightSum,
     noResultValueSum / weightSum,
+#ifndef KATAHEX
     scoreMeanSum / weightSum,
     scoreMeanSqSum / weightSum,
     leadSum / weightSum,
+#endif
     utilitySum / weightSum,
     node.stats.weightSum.load(std::memory_order_acquire),
     node.stats.visits.load(std::memory_order_acquire)
@@ -2337,6 +2508,7 @@ bool Search::getPrunedNodeValues(const SearchNode* nodePtr, ReportedSearchValues
   return true;
 }
 
+#ifndef KATAHEX
 void Search::debugPrintChildrenSummary(std::ostream& out, const SearchNode& node, NNOutput* nnOutput) {
   SearchNodeState nodeState = node.state.load(std::memory_order_acquire);
   int numChildren = 0;
@@ -2359,3 +2531,4 @@ void Search::debugPrintChildrenSummary(std::ostream& out, const SearchNode& node
   }
   out << "numChildren " << numChildren << endl;
 }
+#endif

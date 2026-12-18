@@ -637,3 +637,85 @@ def set_snapshot_metrics(metric_sums, metric_weights, metrics, keys):
         if key in metrics:
             metric_sums[key] = metrics[key]
             metric_weights[key] = 1.0
+
+
+def launch_workers(main, args):
+    """Give each helper rank a pipe to rank zero and share one CPU barrier."""
+    devices = args["multi_gpus"]
+    ids = [int(piece) for piece in devices.split(",")] if devices is not None else [0]
+    world_size = len(ids)
+    if world_size == 1:
+        main(0, 1, args, ids, [], [], None)
+        return
+
+    torch.multiprocessing.set_start_method("spawn")
+    barrier = torch.multiprocessing.Barrier(world_size)
+    readers, writers = [], []
+    for _ in range(world_size - 1):
+        reader, writer = torch.multiprocessing.Pipe()
+        readers.append(reader)
+        writers.append(writer)
+    torch.multiprocessing.spawn(main, nprocs=world_size, args=(world_size, args, ids, readers, writers, barrier))
+
+
+def record_shuffle(train_state, total_rows, max_train_bucket_per_new_data, max_train_bucket_size, samples_per_epoch):
+    """Credit newly available rows once and reset the per-shuffle step counter."""
+    train_state["total_num_data_rows"] = total_rows
+    if max_train_bucket_per_new_data is not None:
+        previous = train_state.setdefault("train_bucket_level_at_row", total_rows)
+        if total_rows > previous:
+            new_rows = total_rows - previous
+            logging.info("Advancing trainbucket row %.0f to %.0f, %.0f new rows", previous, total_rows, new_rows)
+            logging.info("Fill per data %.3f, Max bucket size %.0f", max_train_bucket_per_new_data, max_train_bucket_size)
+            logging.info("Old rows in bucket: %.0f", train_state["train_bucket_level"])
+            cap = max(max_train_bucket_size, samples_per_epoch)
+            train_state["train_bucket_level"] = min(train_state["train_bucket_level"] + new_rows * max_train_bucket_per_new_data, cap)
+            logging.info("New rows in bucket: %.0f", train_state["train_bucket_level"])
+        elif total_rows < previous:
+            logging.warning("Train bucket last filled at %d rows but now there are only %d rows!", previous, total_rows)
+            logging.warning("Data was deleted or this network was transplanted into a new run, resetting the train bucket fill rows")
+        train_state["train_bucket_level_at_row"] = total_rows
+
+    logging.info("Train steps since last reload: %.0f -> 0", train_state["train_steps_since_last_reload"])
+    train_state["train_steps_since_last_reload"] = 0
+
+
+class Lookahead:
+    """Slow weights persist across subepochs. Each subepoch starts a new step count."""
+
+    def __init__(self, optimizer, alpha, k):
+        self.alpha = alpha
+        self.k = k
+        self.slow = {}
+        if k is not None:
+            for group in optimizer.param_groups:
+                for param in group["params"]:
+                    self.slow[param] = torch.zeros_like(param.data).copy_(param.data)
+            logging.info("Using lookahead optimizer %s %s", alpha, k)
+
+    def step(self, counter):
+        if self.k is None:
+            return 0
+        counter += 1
+        if counter < self.k:
+            return counter
+        for param, slow in self.slow.items():
+            slow.add_(param.data.detach() - slow, alpha=self.alpha)
+            param.data.copy_(slow)
+        return 0
+
+    def restore(self):
+        """Discard partial Lookahead updates at the end of an epoch."""
+        for param, slow in self.slow.items():
+            param.data.copy_(slow)
+
+
+def update_swa(swa_model, raw_model, train_state, samples, period, lookahead_counter):
+    if swa_model is None or period is None:
+        return
+    train_state["swa_sample_accum"] += samples
+    # Only average synchronized slow weights.
+    if train_state["swa_sample_accum"] >= period and lookahead_counter == 0:
+        train_state["swa_sample_accum"] = 0
+        logging.info("Accumulating SWA")
+        swa_model.update_parameters(raw_model)

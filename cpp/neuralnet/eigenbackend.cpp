@@ -1195,6 +1195,7 @@ struct TransformerAttentionBlock final : public ResidualBlockIntf {
   vector<float> ropeCosTable;
   vector<float> ropeSinTable;
   int ropeNumPairs;
+  const vector<float> graphBias;
 
   TransformerAttentionBlock() = delete;
   TransformerAttentionBlock(const TransformerAttentionBlock&) = delete;
@@ -1216,7 +1217,8 @@ struct TransformerAttentionBlock final : public ResidualBlockIntf {
       kProj(desc.kProj, [&desc](int oc) { return getRopeSplitChannel(desc,oc); }),
       vProj(desc.vProj),
       outProj(desc.outProj),
-      ropeNumPairs(0)
+      ropeNumPairs(0),
+      graphBias(desc.computeDenseGraphBias(nnX,nnY))
   {
     if(useRope) {
       ropeNumPairs = qHeadDim / 2;
@@ -1383,6 +1385,12 @@ struct TransformerAttentionBlock final : public ResidualBlockIntf {
               float* row = scores + (size_t)i * paddedSeqLen;
               if(maskN[qStart+i] == 0.0f)
                 std::fill(row, row + paddedSeqLen, 0.0f);
+              else if(!graphBias.empty()) {
+                const float* bias = graphBias.data() + ((size_t)h * seqLen + qStart + i) * seqLen;
+                for(int j = 0; j < seqLen; j++)
+                  row[j] = row[j] * scale + bias[j];
+                EigenKernels::maskedSoftmaxRow(paddedSeqLen, row, 1.0f, keyMask, keyMaskBias);
+              }
               else
                 EigenKernels::maskedSoftmaxRow(paddedSeqLen, row, scale, keyMask, keyMaskBias);
             }

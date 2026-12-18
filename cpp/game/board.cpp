@@ -2492,56 +2492,7 @@ bool Board::isEqualForTesting(const Board& other, bool checkNumCaptures, bool ch
 
 //IO FUNCS------------------------------------------------------------------------------------------
 
-char PlayerIO::colorToChar(Color c)
-{
-  switch(c) {
-  case C_BLACK: return 'X';
-  case C_WHITE: return 'O';
-  case C_EMPTY: return '.';
-  default:  return '#';
-  }
-}
-
-string PlayerIO::playerToString(Color c)
-{
-  switch(c) {
-  case C_BLACK: return "Black";
-  case C_WHITE: return "White";
-  case C_EMPTY: return "Empty";
-  default:  return "Wall";
-  }
-}
-
-string PlayerIO::playerToStringShort(Color c)
-{
-  switch(c) {
-  case C_BLACK: return "B";
-  case C_WHITE: return "W";
-  case C_EMPTY: return "E";
-  default:  return "";
-  }
-}
-
-bool PlayerIO::tryParsePlayer(const string& s, Player& pla) {
-  string str = Global::toLower(s);
-  if(str == "black" || str == "b") {
-    pla = P_BLACK;
-    return true;
-  }
-  else if(str == "white" || str == "w") {
-    pla = P_WHITE;
-    return true;
-  }
-  return false;
-}
-
-Player PlayerIO::parsePlayer(const string& s) {
-  Player pla = C_EMPTY;
-  bool suc = tryParsePlayer(s,pla);
-  if(!suc)
-    throw StringError("Could not parse player: " + s);
-  return pla;
-}
+#include "boardio.inc"
 
 string Location::toStringMach(Loc loc, int x_size)
 {
@@ -2562,18 +2513,12 @@ string Location::toString(Loc loc, int x_size, int y_size)
     return string("pass");
   if(loc == Board::NULL_LOC)
     return string("null");
-  const char* xChar = "ABCDEFGHJKLMNOPQRSTUVWXYZ";
   int x = getX(loc,x_size);
   int y = getY(loc,x_size);
   if(x >= x_size || x < 0 || y < 0 || y >= y_size)
     return toStringMach(loc,x_size);
 
-  char buf[128];
-  if(x <= 24)
-    sprintf(buf,"%c%d",xChar[x],y_size-y);
-  else
-    sprintf(buf,"%c%c%d",xChar[x/25-1],xChar[x%25],y_size-y);
-  return string(buf);
+  return formatGtpPoint(x,y_size-y);
 }
 
 string Location::toString(Loc loc, const Board& b) {
@@ -2584,20 +2529,6 @@ string Location::toStringMach(Loc loc, const Board& b) {
   return toStringMach(loc,b.x_size);
 }
 
-static bool tryParseLetterCoordinate(char c, int& x) {
-  if(c >= 'A' && c <= 'H')
-    x = c-'A';
-  else if(c >= 'a' && c <= 'h')
-    x = c-'a';
-  else if(c >= 'J' && c <= 'Z')
-    x = c-'A'-1;
-  else if(c >= 'j' && c <= 'z')
-    x = c-'a'-1;
-  else
-    return false;
-  return true;
-}
-
 bool Location::tryOfString(const string& str, int x_size, int y_size, Loc& result) {
   string s = Global::trim(str);
   if(s.length() < 2)
@@ -2606,51 +2537,20 @@ bool Location::tryOfString(const string& str, int x_size, int y_size, Loc& resul
     result = Board::PASS_LOC;
     return true;
   }
+  int x, y;
   if(s[0] == '(') {
-    if(s[s.length()-1] != ')')
+    if(!tryParseMachinePoint(s,x,y))
       return false;
-    s = s.substr(1,s.length()-2);
-    vector<string> pieces = Global::split(s,',');
-    if(pieces.size() != 2)
-      return false;
-    int x;
-    int y;
-    bool sucX = Global::tryStringToInt(pieces[0],x);
-    bool sucY = Global::tryStringToInt(pieces[1],y);
-    if(!sucX || !sucY)
-      return false;
-    if(x < 0 || y < 0 || x >= x_size || y >= y_size)
-      return false;
-    result = Location::getLoc(x,y,x_size);
-    return true;
   }
   else {
-    int x;
-    if(!tryParseLetterCoordinate(s[0],x))
-      return false;
-
-    //Extended format
-    if((s[1] >= 'A' && s[1] <= 'Z') || (s[1] >= 'a' && s[1] <= 'z')) {
-      int x1;
-      if(!tryParseLetterCoordinate(s[1],x1))
-        return false;
-      x = (x+1) * 25 + x1;
-      s = s.substr(2,s.length()-2);
-    }
-    else {
-      s = s.substr(1,s.length()-1);
-    }
-
-    int y;
-    bool sucY = Global::tryStringToInt(s,y);
-    if(!sucY)
+    if(!tryParseGtpPoint(s,x,y) || y < 1 || y > y_size)
       return false;
     y = y_size - y;
-    if(x < 0 || y < 0 || x >= x_size || y >= y_size)
-      return false;
-    result = Location::getLoc(x,y,x_size);
-    return true;
   }
+  if(x < 0 || y < 0 || x >= x_size || y >= y_size)
+    return false;
+  result = Location::getLoc(x,y,x_size);
+  return true;
 }
 
 bool Location::tryOfStringAllowNull(const string& str, int x_size, int y_size, Loc& result) {
@@ -2692,80 +2592,6 @@ Loc Location::ofStringAllowNull(const string& str, const Board& b) {
   return ofStringAllowNull(str,b.x_size,b.y_size);
 }
 
-vector<Loc> Location::parseSequence(const string& str, const Board& board) {
-  vector<string> pieces = Global::split(Global::trim(str),' ');
-  vector<Loc> locs;
-  for(size_t i = 0; i<pieces.size(); i++) {
-    string piece = Global::trim(pieces[i]);
-    if(piece.length() <= 0)
-      continue;
-    locs.push_back(Location::ofString(piece,board));
-  }
-  return locs;
-}
-
-void Board::printBoard(ostream& out, const Board& board, Loc markLoc, const vector<Move>* hist) {
-  if(hist != NULL)
-    out << "MoveNum: " << hist->size() << " ";
-  out << "HASH: " << board.pos_hash << "\n";
-  bool showCoords = board.x_size <= 50 && board.y_size <= 50;
-  if(showCoords) {
-    const char* xChar = "ABCDEFGHJKLMNOPQRSTUVWXYZ";
-    out << "  ";
-    for(int x = 0; x < board.x_size; x++) {
-      if(x <= 24) {
-        out << " ";
-        out << xChar[x];
-      }
-      else {
-        out << "A" << xChar[x-25];
-      }
-    }
-    out << "\n";
-  }
-
-  for(int y = 0; y < board.y_size; y++)
-  {
-    if(showCoords) {
-      char buf[16];
-      sprintf(buf,"%2d",board.y_size-y);
-      out << buf << ' ';
-    }
-    for(int x = 0; x < board.x_size; x++)
-    {
-      Loc loc = Location::getLoc(x,y,board.x_size);
-      char s = PlayerIO::colorToChar(board.colors[loc]);
-      if(board.colors[loc] == C_EMPTY && markLoc == loc)
-        out << '@';
-      else
-        out << s;
-
-      bool histMarked = false;
-      if(hist != NULL) {
-        size_t start = hist->size() >= 3 ? hist->size()-3 : 0;
-        for(size_t i = 0; start+i < hist->size(); i++) {
-          if((*hist)[start+i].loc == loc) {
-            out << (1+i);
-            histMarked = true;
-            break;
-          }
-        }
-      }
-
-      if(x < board.x_size-1 && !histMarked)
-        out << ' ';
-    }
-    out << "\n";
-  }
-  out << "\n";
-}
-
-ostream& operator<<(ostream& out, const Board& board) {
-  Board::printBoard(out,board,Board::NULL_LOC,NULL);
-  return out;
-}
-
-
 string Board::toStringSimple(const Board& board, char lineDelimiter) {
   string s;
   for(int y = 0; y < board.y_size; y++) {
@@ -2780,23 +2606,9 @@ string Board::toStringSimple(const Board& board, char lineDelimiter) {
 
 Board Board::parseBoard(int xSize, int ySize, const string& s, char lineDelimiter) {
   Board board(xSize,ySize);
-  vector<string> lines = Global::split(Global::trim(s),lineDelimiter);
-
-  //Throw away coordinate labels line if it exists
-  if(lines.size() == ySize+1 && Global::isPrefix(lines[0],"A"))
-    lines.erase(lines.begin());
-
-  if(lines.size() != ySize)
-    throw StringError("Board::parseBoard - string has different number of board rows than ySize");
-
+  vector<string> lines = parseBoardRows(s,lineDelimiter,ySize);
   for(int y = 0; y<ySize; y++) {
-    string line = Global::trim(lines[y]);
-    //Throw away coordinates if they exist
-    size_t firstNonDigitIdx = 0;
-    while(firstNonDigitIdx < line.length() && Global::isDigit(line[firstNonDigitIdx]))
-      firstNonDigitIdx++;
-    line.erase(0,firstNonDigitIdx);
-    line = Global::trim(line);
+    const string& line = lines[y];
 
     if(line.length() != xSize && line.length() != 2*xSize-1)
       throw StringError("Board::parseBoard - line length not compatible with xSize");

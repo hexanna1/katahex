@@ -1,5 +1,12 @@
 #include "../neuralnet/nninputs.h"
+#ifdef KATAHEX
+#include "native/tensor.h"
+#include "../game/benty.h"
+
+#include <numeric>
+#else
 #include "../neuralnet/modelversion.h"
+#endif
 
 #include "../core/test.h"
 
@@ -8,16 +15,19 @@ using namespace std;
 //-----------------------------------------------------------------------------------------------------------
 //-----------------------------------------------------------------------------------------------------------
 
+#ifndef KATAHEX
 const Hash128 MiscNNInputParams::ZOBRIST_CONSERVATIVE_PASS =
   Hash128(0x0c2b96f4b8ae2da9ULL, 0x5a14dee208fec0edULL);
 const Hash128 MiscNNInputParams::ZOBRIST_FRIENDLY_PASS =
   Hash128(0xe750505a66f7c5c2ULL, 0x7a83139bf632d6c4ULL);
 const Hash128 MiscNNInputParams::ZOBRIST_PASSING_HACKS =
   Hash128(0x9c89f4fd3ce5a92cULL, 0x268c9aff79c64d00ULL);
+#endif
 const Hash128 MiscNNInputParams::ZOBRIST_PLAYOUT_DOUBLINGS =
   Hash128(0xa5e6114d380bfc1dULL, 0x4160557f1222f4adULL);
 const Hash128 MiscNNInputParams::ZOBRIST_NN_POLICY_TEMP =
   Hash128(0xebcbdfeec6f4334bULL, 0xb85e43ee243b5ad2ULL);
+#ifndef KATAHEX
 const Hash128 MiscNNInputParams::ZOBRIST_AVOID_MYTDAGGER_HACK =
   Hash128(0x612d22ec402ce054ULL, 0x0db915c49de527aeULL);
 const Hash128 MiscNNInputParams::ZOBRIST_POLICY_OPTIMISM =
@@ -287,29 +297,40 @@ void NNInputs::fillScoring(
 //-----------------------------------------------------------------------------------------------------------
 
 
+#endif
 NNOutput::NNOutput()
+#ifdef KATAHEX
+  :noisedPolicyProbs(NULL)
+#else
   :whiteOwnerMap(NULL),noisedPolicyProbs(NULL)
+#endif
 {}
 NNOutput::NNOutput(const NNOutput& other) {
   nnHash = other.nnHash;
   whiteWinProb = other.whiteWinProb;
   whiteLossProb = other.whiteLossProb;
   whiteNoResultProb = other.whiteNoResultProb;
+#ifndef KATAHEX
   whiteScoreMean = other.whiteScoreMean;
   whiteScoreMeanSq = other.whiteScoreMeanSq;
   whiteLead = other.whiteLead;
+#endif
   varTimeLeft = other.varTimeLeft;
   shorttermWinlossError = other.shorttermWinlossError;
+#ifndef KATAHEX
   shorttermScoreError = other.shorttermScoreError;
+#endif
 
   nnXLen = other.nnXLen;
   nnYLen = other.nnYLen;
+#ifndef KATAHEX
   if(other.whiteOwnerMap != NULL) {
     whiteOwnerMap = new float[nnXLen * nnYLen];
     std::copy(other.whiteOwnerMap, other.whiteOwnerMap + nnXLen * nnYLen, whiteOwnerMap);
   }
   else
     whiteOwnerMap = NULL;
+#endif
 
   if(other.noisedPolicyProbs != NULL) {
     noisedPolicyProbs = new float[NNPos::MAX_NN_POLICY_SIZE];
@@ -319,7 +340,9 @@ NNOutput::NNOutput(const NNOutput& other) {
     noisedPolicyProbs = NULL;
 
   std::copy(other.policyProbs, other.policyProbs+NNPos::MAX_NN_POLICY_SIZE, policyProbs);
+#ifndef KATAHEX
   policyOptimismUsed = other.policyOptimismUsed;
+#endif
 }
 
 NNOutput::NNOutput(const vector<shared_ptr<NNOutput>>& others) {
@@ -335,37 +358,50 @@ NNOutput::NNOutput(const vector<shared_ptr<NNOutput>>& others) {
   whiteWinProb = 0.0f;
   whiteLossProb = 0.0f;
   whiteNoResultProb = 0.0f;
+#ifndef KATAHEX
   whiteScoreMean = 0.0f;
   whiteScoreMeanSq = 0.0f;
   whiteLead = 0.0f;
+#endif
   varTimeLeft = 0.0f;
   shorttermWinlossError = 0.0f;
+#ifndef KATAHEX
   shorttermScoreError = 0.0f;
+#endif
   for(int i = 0; i<len; i++) {
     const NNOutput& other = *(others[i]);
     whiteWinProb += other.whiteWinProb;
     whiteLossProb += other.whiteLossProb;
     whiteNoResultProb += other.whiteNoResultProb;
+#ifndef KATAHEX
     whiteScoreMean += other.whiteScoreMean;
     whiteScoreMeanSq += other.whiteScoreMeanSq;
     whiteLead += other.whiteLead;
+#endif
     varTimeLeft += other.varTimeLeft;
     shorttermWinlossError += other.shorttermWinlossError;
+#ifndef KATAHEX
     shorttermScoreError += other.shorttermScoreError;
+#endif
   }
   whiteWinProb /= floatLen;
   whiteLossProb /= floatLen;
   whiteNoResultProb /= floatLen;
+#ifndef KATAHEX
   whiteScoreMean /= floatLen;
   whiteScoreMeanSq /= floatLen;
   whiteLead /= floatLen;
+#endif
   varTimeLeft /= floatLen;
   shorttermWinlossError /= floatLen;
+#ifndef KATAHEX
   shorttermScoreError /= floatLen;
+#endif
 
   nnXLen = others[0]->nnXLen;
   nnYLen = others[0]->nnYLen;
 
+#ifndef KATAHEX
   {
     float whiteOwnerMapCount = 0.0f;
     whiteOwnerMap = NULL;
@@ -388,6 +424,7 @@ NNOutput::NNOutput(const vector<shared_ptr<NNOutput>>& others) {
     }
   }
 
+#endif
   noisedPolicyProbs = NULL;
 
   //For technical correctness in case of impossibly rare hash collisions:
@@ -414,6 +451,7 @@ NNOutput::NNOutput(const vector<shared_ptr<NNOutput>>& others) {
         policyProbs[pos] /= floatLen;
     }
   }
+#ifndef KATAHEX
   {
     bool allOptimismsMatch = true;
     for(int i = 1; i<len; i++) {
@@ -432,6 +470,7 @@ NNOutput::NNOutput(const vector<shared_ptr<NNOutput>>& others) {
       }
     }
   }
+#endif
 }
 
 NNOutput& NNOutput::operator=(const NNOutput& other) {
@@ -441,15 +480,20 @@ NNOutput& NNOutput::operator=(const NNOutput& other) {
   whiteWinProb = other.whiteWinProb;
   whiteLossProb = other.whiteLossProb;
   whiteNoResultProb = other.whiteNoResultProb;
+#ifndef KATAHEX
   whiteScoreMean = other.whiteScoreMean;
   whiteScoreMeanSq = other.whiteScoreMeanSq;
   whiteLead = other.whiteLead;
+#endif
   varTimeLeft = other.varTimeLeft;
   shorttermWinlossError = other.shorttermWinlossError;
+#ifndef KATAHEX
   shorttermScoreError = other.shorttermScoreError;
+#endif
 
   nnXLen = other.nnXLen;
   nnYLen = other.nnYLen;
+#ifndef KATAHEX
   if(whiteOwnerMap != NULL)
     delete[] whiteOwnerMap;
   if(other.whiteOwnerMap != NULL) {
@@ -458,6 +502,7 @@ NNOutput& NNOutput::operator=(const NNOutput& other) {
   }
   else
     whiteOwnerMap = NULL;
+#endif
   if(noisedPolicyProbs != NULL)
     delete[] noisedPolicyProbs;
   if(other.noisedPolicyProbs != NULL) {
@@ -468,17 +513,21 @@ NNOutput& NNOutput::operator=(const NNOutput& other) {
     noisedPolicyProbs = NULL;
 
   std::copy(other.policyProbs, other.policyProbs+NNPos::MAX_NN_POLICY_SIZE, policyProbs);
+#ifndef KATAHEX
   policyOptimismUsed = other.policyOptimismUsed;
+#endif
 
   return *this;
 }
 
 
 NNOutput::~NNOutput() {
+#ifndef KATAHEX
   if(whiteOwnerMap != NULL) {
     delete[] whiteOwnerMap;
     whiteOwnerMap = NULL;
   }
+#endif
   if(noisedPolicyProbs != NULL) {
     delete[] noisedPolicyProbs;
     noisedPolicyProbs = NULL;
@@ -486,6 +535,7 @@ NNOutput::~NNOutput() {
 }
 
 
+#ifndef KATAHEX
 void NNOutput::debugPrint(ostream& out, const Board& board) const {
   out << "Win " << Global::strprintf("%.2fc",whiteWinProb*100) << endl;
   out << "Loss " << Global::strprintf("%.2fc",whiteLossProb*100) << endl;
@@ -524,15 +574,14 @@ void NNOutput::debugPrint(ostream& out, const Board& board) const {
     out << endl;
   }
 }
+#endif
 
 //-------------------------------------------------------------------------------------------------------------
 
-static void copyWithSymmetry(const float* src, float* dst, int nSize, int hSize, int wSize, int cSize, bool useNHWC, int symmetry, bool reverse) {
-  bool transpose = (symmetry & 0x4) != 0 && hSize == wSize;
-  bool flipX = (symmetry & 0x2) != 0;
-  bool flipY = (symmetry & 0x1) != 0;
-  if(transpose && !reverse)
-    std::swap(flipX,flipY);
+static void copyRectWithSymmetry(
+  const float* src, float* dst, int nSize, int hSize, int wSize, int cSize,
+  bool useNHWC, bool transpose, bool flipX, bool flipY
+) {
   if(useNHWC) {
     int nStride = hSize * wSize * cSize;
     int hStride = wSize * cSize;
@@ -588,6 +637,18 @@ static void copyWithSymmetry(const float* src, float* dst, int nSize, int hSize,
   }
 }
 
+
+#ifdef KATAHEX
+#include "../../games/neuralnet/nninputs.inc"
+#else
+static void copyWithSymmetry(const float* src, float* dst, int nSize, int hSize, int wSize, int cSize, bool useNHWC, int symmetry, bool reverse) {
+  bool transpose = (symmetry & 0x4) != 0 && hSize == wSize;
+  bool flipX = (symmetry & 0x2) != 0;
+  bool flipY = (symmetry & 0x1) != 0;
+  if(transpose && !reverse)
+    std::swap(flipX,flipY);
+  copyRectWithSymmetry(src,dst,nSize,hSize,wSize,cSize,useNHWC,transpose,flipX,flipY);
+}
 
 void SymmetryHelpers::copyInputsWithSymmetry(const float* src, float* dst, int nSize, int hSize, int wSize, int cSize, bool useNHWC, int symmetry) {
   copyWithSymmetry(src, dst, nSize, hSize, wSize, cSize, useNHWC, symmetry, false);
@@ -673,12 +734,20 @@ Board SymmetryHelpers::getSymBoard(const Board& board, int symmetry) {
   return symBoard;
 }
 
+#endif
+
 void SymmetryHelpers::markDuplicateMoveLocs(
   const Board& board,
   const BoardHistory& hist,
+#ifndef KATAHEX
   const std::vector<int>* onlySymmetries,
+#endif
   const std::vector<int>& avoidMoves,
+  const std::vector<int>& oppAvoidMoves,
   bool* isSymDupLoc,
+#ifdef KATAHEX
+  Loc* representative,
+#endif
   std::vector<int>& validSymmetries
 ) {
   std::fill(isSymDupLoc, isSymDupLoc + Board::MAX_ARR_SIZE, false);
@@ -686,6 +755,9 @@ void SymmetryHelpers::markDuplicateMoveLocs(
   validSymmetries.reserve(SymmetryHelpers::NUM_SYMMETRIES);
   validSymmetries.push_back(0);
 
+#ifdef KATAHEX
+  int symmetrySearchUpperBound = numSymmetries(board.shape);
+#else
   //The board should never be considered symmetric if any moves are banned by ko or superko
   if(board.ko_loc != Board::NULL_LOC)
     return;
@@ -699,19 +771,34 @@ void SymmetryHelpers::markDuplicateMoveLocs(
   //If board has different sizes of x and y, we will not search symmetries involved with transpose.
   int symmetrySearchUpperBound = board.x_size == board.y_size ? SymmetryHelpers::NUM_SYMMETRIES : SymmetryHelpers::NUM_SYMMETRIES_WITHOUT_TRANSPOSE;
 
+#endif
   for(int symmetry = 1; symmetry < symmetrySearchUpperBound; symmetry++) {
+#ifndef KATAHEX
     if(onlySymmetries != NULL && !contains(*onlySymmetries,symmetry))
       continue;
 
+#endif
     bool isBoardSym = true;
     for(int y = 0; y < board.y_size; y++) {
       for(int x = 0; x < board.x_size; x++) {
         Loc loc = Location::getLoc(x, y, board.x_size);
+#ifdef KATAHEX
+        if(!board.isOnBoard(loc))
+          continue;
+#endif
         Loc symLoc = getSymLoc(x, y, board,symmetry);
         bool isStoneSym = (board.colors[loc] == board.colors[symLoc]);
+        // Root exclusions are handled below. The opponent next plays at depth 1, the root player at 2.
+        bool isMoveSym =
+          (oppAvoidMoves.empty() || std::max(1,oppAvoidMoves[loc]) == std::max(1,oppAvoidMoves[symLoc])) &&
+          (avoidMoves.empty() || std::max(2,avoidMoves[loc]) == std::max(2,avoidMoves[symLoc]));
+#ifdef KATAHEX
+        if(!isStoneSym || !isMoveSym) {
+#else
         bool isKoRecapBlockedSym = hist.encorePhase > 0 ? hist.koRecapBlocked[loc] == hist.koRecapBlocked[symLoc] : true;
         bool isSecondEncoreStartColorsSym = hist.encorePhase == 2 ? hist.scoringState.secondEncoreStartColors[loc] == hist.scoringState.secondEncoreStartColors[symLoc] : true;
-        if(!isStoneSym || !isKoRecapBlockedSym || !isSecondEncoreStartColorsSym) {
+        if(!isStoneSym || !isMoveSym || !isKoRecapBlockedSym || !isSecondEncoreStartColorsSym) {
+#endif
           isBoardSym = false;
           break;
         }
@@ -723,43 +810,36 @@ void SymmetryHelpers::markDuplicateMoveLocs(
       validSymmetries.push_back(symmetry);
   }
 
-  //The way we iterate is to achieve https://senseis.xmp.net/?PlayingTheFirstMoveInTheUpperRightCorner%2FDiscussion
-  //Reverse the iteration order for white, so that natural openings result in white on the left and black on the right
-  //as is common now in SGFs
-  if(hist.presumedNextMovePla == P_BLACK) {
-    for(int x = board.x_size-1; x >= 0; x--) {
-      for(int y = 0; y < board.y_size; y++) {
-        Loc loc = Location::getLoc(x, y, board.x_size);
-        if(avoidMoves.size() > 0 && avoidMoves[loc] > 0)
+  // Visit points in opposite orders for Black and White. The first available
+  // point in each orbit represents all its symmetric moves.
+  const bool black = hist.presumedNextMovePla == P_BLACK;
+  for(int i = 0; i<board.x_size; i++) {
+    int x = black ? board.x_size-1-i : i;
+    for(int j = 0; j<board.y_size; j++) {
+      int y = black ? j : board.y_size-1-j;
+      Loc loc = Location::getLoc(x,y,board.x_size);
+#ifdef KATAHEX
+      if(!board.isOnBoard(loc))
+        continue;
+#endif
+      if(isSymDupLoc[loc] || (!avoidMoves.empty() && avoidMoves[loc] > 0))
+        continue;
+      for(int symmetry: validSymmetries) {
+        if(symmetry == 0)
           continue;
-        for(int symmetry: validSymmetries) {
-          if(symmetry == 0)
-            continue;
-          Loc symLoc = getSymLoc(x, y, board, symmetry);
-          if(!isSymDupLoc[loc] && loc != symLoc)
-            isSymDupLoc[symLoc] = true;
-        }
-      }
-    }
-  }
-  else {
-    for(int x = 0; x < board.x_size; x++) {
-      for(int y = board.y_size-1; y >= 0; y--) {
-        Loc loc = Location::getLoc(x, y, board.x_size);
-        if(avoidMoves.size() > 0 && avoidMoves[loc] > 0)
+        Loc symLoc = getSymLoc(x,y,board,symmetry);
+        if(loc == symLoc)
           continue;
-        for(int symmetry: validSymmetries) {
-          if(symmetry == 0)
-            continue;
-          Loc symLoc = getSymLoc(x, y, board, symmetry);
-          if(!isSymDupLoc[loc] && loc != symLoc)
-            isSymDupLoc[symLoc] = true;
-        }
+        isSymDupLoc[symLoc] = true;
+#ifdef KATAHEX
+        representative[symLoc] = loc;
+#endif
       }
     }
   }
 }
 
+#ifndef KATAHEX
 static double getSymmetryDifference(const Board& board, const Board& other, int symmetry, double maxDifferenceToReport) {
   double thisDifference = 0.0;
   for(int y = 0; y<board.y_size; y++) {
@@ -2769,3 +2849,4 @@ void NNInputs::fillRowV7(
   }
 
 }
+#endif

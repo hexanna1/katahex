@@ -9,26 +9,32 @@ struct SearchNode;
 struct AnalysisData {
   //Utilities and scores should all be from white's perspective
   Loc move;
-  int64_t numVisits;
+  int64_t numVisits; // Visits through this edge. The child may have additional visits.
   double playSelectionValue; //Similar units to visits, but might have LCB adjustments
   double lcb; //In units of utility
   double radius; //In units of utility
   double utility; //From -1 to 1 or -1.25 to -1.25 or other similar bounds, depending on score utility
   double resultUtility; //Utility from winloss result
+#ifndef KATAHEX
   double scoreUtility; //Utility from score. Summing with resultUtility gives utility.
+#endif
   double winLossValue; //From -1 to 1
   double noResultValue; //From 0 to 1
   double policyPrior; //From 0 to 1
+#ifndef KATAHEX
   double scoreMean; //In units of points
   double scoreStdev; //In units of points
   double lead; //In units of points
+#endif
   double ess; //Effective sample size of the child's values taking into account weighting. Can be smaller than visits due to lopsided weights.
               //Can also be larger than numVisits if the child was also searched via other paths.
   double weightFactor; //Due to child value weighting
   double weightSum; //Internal value that is used instead of visits for everything
   double weightSqSum; //Sum of squares
   double utilitySqAvg;
+#ifndef KATAHEX
   double scoreMeanSqAvg;
+#endif
   int64_t childVisits; //Visits of the underlying child node
   double childWeightSum; //Weight sum of the underlying child node
   int order; //Preference order of the moves, 0 is best
@@ -41,6 +47,7 @@ struct AnalysisData {
   const SearchNode* node; //ONLY valid so long as search is not cleared
 
   AnalysisData();
+#ifndef KATAHEX
   AnalysisData(const AnalysisData& other);
   AnalysisData(AnalysisData&& other) noexcept;
   ~AnalysisData();
@@ -49,13 +56,16 @@ struct AnalysisData {
   AnalysisData& operator=(AnalysisData&& other) noexcept;
 
   bool pvContainsPass() const;
+#endif
   void writePV(std::ostream& out, const Board& board) const;
   void writePVVisits(std::ostream& out) const;
   void writePVEdgeVisits(std::ostream& out) const;
+#ifndef KATAHEX
   void writePVUpToPhaseEnd(std::ostream& out, const Board& initialBoard, const BoardHistory& initialHist, Player initialPla) const;
   void writePVVisitsUpToPhaseEnd(std::ostream& out, const Board& initialBoard, const BoardHistory& initialHist, Player initialPla) const;
   void writePVEdgeVisitsUpToPhaseEnd(std::ostream& out, const Board& initialBoard, const BoardHistory& initialHist, Player initialPla) const;
   int getPVLenUpToPhaseEnd(const Board& initialBoard, const BoardHistory& initialHist, Player initialPla) const;
+#endif
 };
 
 bool operator<(const AnalysisData& a0, const AnalysisData& a1);

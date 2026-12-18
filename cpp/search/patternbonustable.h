@@ -40,8 +40,14 @@ struct PatternBonusTable {
     size_t maxFiles,
     const std::vector<std::string>& allowedPlayerNames,
     Logger& logger,
+#ifdef KATAHEX
+    const std::string& logSource,
+    BoardShape defaultShape
+#else
     const std::string& logSource
+#endif
   );
+#ifndef KATAHEX
 
   void avoidRepeatedPosMovesAndDeleteExcessFiles(
     const std::vector<std::string>& posesDirsToLoadAndPrune,
@@ -53,8 +59,7 @@ struct PatternBonusTable {
     Logger& logger,
     const std::string& logSource
   );
+#endif
 };
 
 #endif
-
-

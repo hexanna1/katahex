@@ -9,6 +9,98 @@
 
 using namespace std;
 
+namespace Setup {
+namespace {
+//A config key to look up for a model. A per-model candidate stands for the keys prefix + idx + suffix, one for each
+//config index idx. Any other candidate is the single key prefix, which applies to all models.
+struct KeyCandidate {
+  string prefix;
+  string suffix;
+  bool perModel;
+  KeyCandidate(const char* key): prefix(key), suffix(), perModel(false) {}
+  KeyCandidate(const string& key): prefix(key), suffix(), perModel(false) {}
+  KeyCandidate(const string& p, const string& s, bool isPerModel): prefix(p), suffix(s), perModel(isPerModel) {}
+};
+
+KeyCandidate modelKey(const string& prefix, const string& suffix = string()) {
+  return KeyCandidate(prefix,suffix,true);
+}
+
+// Both engines use the same precedence. A shared Go evaluator also checks for
+// conflicting overrides across the model indices that refer to it.
+struct NNOptions {
+  ConfigParser& cfg;
+  const string& backendPrefix;
+  std::function<string(const vector<KeyCandidate>&)> firstSetKey;
+
+  bool inputsUseNHWC(bool defaultNHWC) const {
+    const string key = firstSetKey({
+      modelKey(backendPrefix+"InputsUseNHWC"), modelKey("inputsUseNHWC"), backendPrefix+"InputsUseNHWC", "inputsUseNHWC"
+    });
+    return key.empty() ? defaultNHWC : cfg.getBool(key);
+  }
+
+  string randomSeed(Rand& seedRand, bool distributed) const {
+    const string key = distributed ? string() : firstSetKey({modelKey("nnRandSeed"), "nnRandSeed"});
+    return key.empty() ? Global::uint64ToString(seedRand.nextUInt64()) : cfg.getString(key);
+  }
+
+  vector<int> devices(int numNNServerThreadsPerModel) const {
+    vector<int> gpuIdxByServerThread;
+    for(int j = 0; j<numNNServerThreadsPerModel; j++) {
+      const string threadStr = "Thread" + Global::intToString(j);
+      const string gpuKey = firstSetKey({
+        modelKey(backendPrefix+"DeviceToUseModel", threadStr), modelKey(backendPrefix+"GpuToUseModel", threadStr),
+        modelKey("deviceToUseModel", threadStr), modelKey("gpuToUseModel", threadStr),
+        modelKey(backendPrefix+"DeviceToUseModel"), modelKey(backendPrefix+"GpuToUseModel"),
+        modelKey("deviceToUseModel"), modelKey("gpuToUseModel"),
+        backendPrefix+"DeviceToUse"+threadStr, backendPrefix+"GpuToUse"+threadStr, "deviceToUse"+threadStr, "gpuToUse"+threadStr,
+        backendPrefix+"DeviceToUse", backendPrefix+"GpuToUse", "deviceToUse", "gpuToUse"
+      });
+      gpuIdxByServerThread.push_back(gpuKey.size() > 0 ? cfg.getInt(gpuKey,0,1023) : -1);
+    }
+    return gpuIdxByServerThread;
+  }
+
+  enabled_t fp16() const {
+    const string key = firstSetKey({modelKey(backendPrefix+"UseFP16-"), modelKey("useFP16-"), backendPrefix+"UseFP16", "useFP16"});
+    return key.empty() ? enabled_t::Auto : cfg.getEnabled(key);
+  }
+};
+
+pair<int,int> loadNNCacheSizes(ConfigParser& cfg, setup_for_t setupFor) {
+  int nnCacheSizePowerOfTwo =
+    cfg.contains("nnCacheSizePowerOfTwo") ? cfg.getInt("nnCacheSizePowerOfTwo", -1, 48) :
+    setupFor == SETUP_FOR_GTP ? 20 :
+#ifndef KATAHEX
+    setupFor == SETUP_FOR_BENCHMARK ? 20 :
+    setupFor == SETUP_FOR_BENCHMARKNN ? 16 :
+    setupFor == SETUP_FOR_DISTRIBUTED ? 19 :
+#endif
+    setupFor == SETUP_FOR_MATCH ? 21 :
+    setupFor == SETUP_FOR_ANALYSIS ? 23 :
+    cfg.getInt("nnCacheSizePowerOfTwo", -1, 48);
+
+  int nnMutexPoolSizePowerOfTwo =
+    cfg.contains("nnMutexPoolSizePowerOfTwo") ? cfg.getInt("nnMutexPoolSizePowerOfTwo", -1, 24) :
+    setupFor == SETUP_FOR_GTP ? 16 :
+#ifndef KATAHEX
+    setupFor == SETUP_FOR_BENCHMARK ? 16 :
+    setupFor == SETUP_FOR_BENCHMARKNN ? 12 :
+    setupFor == SETUP_FOR_DISTRIBUTED ? 16 :
+#endif
+    setupFor == SETUP_FOR_MATCH ? 17 :
+    setupFor == SETUP_FOR_ANALYSIS ? 17 :
+    cfg.getInt("nnMutexPoolSizePowerOfTwo", -1, 24);
+
+  return {nnCacheSizePowerOfTwo,nnMutexPoolSizePowerOfTwo};
+}
+}
+}
+
+#ifdef KATAHEX
+#include "../../games/program/setup.inc"
+#else
 void Setup::initializeSession(ConfigParser& cfg) {
   (void)cfg;
   NeuralNet::globalInitialize();
@@ -160,16 +252,6 @@ Setup::LoadedNNEvaluators Setup::initializeNNEvaluators(
     idxsByDistinct[distinctByIdx[idx]].push_back(idx);
   }
 
-  //A config key to look up for a model. A per-model candidate stands for the keys prefix + idx + suffix, one for each
-  //config index idx. Any other candidate is the single key prefix, which applies to all models.
-  struct KeyCandidate {
-    string prefix;
-    string suffix;
-    bool perModel;
-    KeyCandidate(const char* key): prefix(key), suffix(), perModel(false) {}
-    KeyCandidate(const string& key): prefix(key), suffix(), perModel(false) {}
-    KeyCandidate(const string& p, const string& s, bool isPerModel): prefix(p), suffix(s), perModel(isPerModel) {}
-  };
   //Returns the key to read for the evaluator shared by sharedIdxs: the first candidate that is set in the config, or the
   //empty string if none are. Only that key is read, so that the other candidates are still reported as unused if set.
   //A per-model candidate counts as set if it is set for any used index. Since config indices may share an evaluator,
@@ -226,9 +308,6 @@ Setup::LoadedNNEvaluators Setup::initializeNNEvaluators(
   LoadedNNEvaluators result;
   for(size_t d = 0; d<idxsByDistinct.size(); d++) {
     const vector<int>& sharedIdxs = idxsByDistinct[d];
-    auto modelKey = [](const string& prefix, const string& suffix = string()) {
-      return KeyCandidate(prefix, suffix, true);
-    };
     auto firstSetKey = [&](const vector<KeyCandidate>& candidates) {
       return findFirstSetKey(sharedIdxs, candidates);
     };
@@ -267,23 +346,15 @@ Setup::LoadedNNEvaluators Setup::initializeNNEvaluators(
         requireExactNNLen = cfg.getBool(requireKey);
     }
 
+    NNOptions options{cfg,backendPrefix,firstSetKey};
     //ROCm defaults to NHWC inputs like CUDA: its compute layout is NHWC in the default FP16 path
     //(transformers always, convnets on the archs where NHWC is faster), and unlike cuDNN, MIOpen
     //cannot consume mismatched input/compute layouts for free - it costs a device transpose.
-    bool inputsUseNHWC = backendPrefix == "opencl" || backendPrefix == "trt" || backendPrefix == "metal" || backendPrefix == "onnx" ? false : true;
-    const string nhwcKey = firstSetKey({
-      modelKey(backendPrefix+"InputsUseNHWC"), modelKey("inputsUseNHWC"), backendPrefix+"InputsUseNHWC", "inputsUseNHWC"
-    });
-    if(nhwcKey.size() > 0)
-      inputsUseNHWC = cfg.getBool(nhwcKey);
-
-    bool nnRandomize =
-      setupFor == SETUP_FOR_DISTRIBUTED ? true :
-      cfg.contains("nnRandomize") ? cfg.getBool("nnRandomize") :
-      true;
-
-    const string nnRandSeedKey = setupFor == SETUP_FOR_DISTRIBUTED ? string() : firstSetKey({modelKey("nnRandSeed"), "nnRandSeed"});
-    const string nnRandSeed = nnRandSeedKey.size() > 0 ? cfg.getString(nnRandSeedKey) : Global::uint64ToString(seedRand.nextUInt64());
+    bool inputsUseNHWC = options.inputsUseNHWC(
+      backendPrefix != "opencl" && backendPrefix != "trt" && backendPrefix != "metal" && backendPrefix != "onnx"
+    );
+    bool nnRandomize = setupFor == SETUP_FOR_DISTRIBUTED || !cfg.contains("nnRandomize") || cfg.getBool("nnRandomize");
+    const string nnRandSeed = options.randomSeed(seedRand,setupFor == SETUP_FOR_DISTRIBUTED);
     logger.write("nnRandSeed" + idxsStr + " = " + nnRandSeed);
 
 #ifndef USE_EIGEN_BACKEND
@@ -297,20 +368,7 @@ Setup::LoadedNNEvaluators Setup::initializeNNEvaluators(
       computeDefaultEigenBackendThreads(expectedConcurrentEvals,logger);
 #endif
 
-    vector<int> gpuIdxByServerThread;
-    for(int j = 0; j<numNNServerThreadsPerModel; j++) {
-      const string threadStr = "Thread" + Global::intToString(j);
-      const string gpuKey = firstSetKey({
-        modelKey(backendPrefix+"DeviceToUseModel", threadStr), modelKey(backendPrefix+"GpuToUseModel", threadStr),
-        modelKey("deviceToUseModel", threadStr), modelKey("gpuToUseModel", threadStr),
-        modelKey(backendPrefix+"DeviceToUseModel"), modelKey(backendPrefix+"GpuToUseModel"),
-        modelKey("deviceToUseModel"), modelKey("gpuToUseModel"),
-        backendPrefix+"DeviceToUse"+threadStr, backendPrefix+"GpuToUse"+threadStr, "deviceToUse"+threadStr, "gpuToUse"+threadStr,
-        backendPrefix+"DeviceToUse", backendPrefix+"GpuToUse", "deviceToUse", "gpuToUse"
-      });
-      gpuIdxByServerThread.push_back(gpuKey.size() > 0 ? cfg.getInt(gpuKey,0,1023) : -1);
-    }
-
+    auto gpuIdxByServerThread = options.devices(numNNServerThreadsPerModel);
     string homeDataDirOverride = loadHomeDataDirOverride(cfg);
 
     // Backend-specific options (e.g. openclTunerFile, cudaDisableGraphSDPA) are read directly by the
@@ -318,10 +376,7 @@ Setup::LoadedNNEvaluators Setup::initializeNNEvaluators(
     // prefix convention, the getBackendPrefixes() loop above already marks them used for the backends
     // that don't read them, so no explicit mark-used is needed here.
 
-    enabled_t useFP16Mode = enabled_t::Auto;
-    const string fp16Key = firstSetKey({modelKey(backendPrefix+"UseFP16-"), modelKey("useFP16-"), backendPrefix+"UseFP16", "useFP16"});
-    if(fp16Key.size() > 0)
-      useFP16Mode = cfg.getEnabled(fp16Key);
+    enabled_t useFP16Mode = options.fp16();
 
     int forcedSymmetry = -1;
     if(setupFor != SETUP_FOR_DISTRIBUTED && cfg.contains("nnForcedSymmetry"))
@@ -332,25 +387,7 @@ Setup::LoadedNNEvaluators Setup::initializeNNEvaluators(
       + " useFP16 " + useFP16Mode.toString()
     );
 
-    int nnCacheSizePowerOfTwo =
-      cfg.contains("nnCacheSizePowerOfTwo") ? cfg.getInt("nnCacheSizePowerOfTwo", -1, 48) :
-      setupFor == SETUP_FOR_GTP ? 20 :
-      setupFor == SETUP_FOR_BENCHMARK ? 20 :
-      setupFor == SETUP_FOR_BENCHMARKNN ? 16 :
-      setupFor == SETUP_FOR_DISTRIBUTED ? 19 :
-      setupFor == SETUP_FOR_MATCH ? 21 :
-      setupFor == SETUP_FOR_ANALYSIS ? 23 :
-      cfg.getInt("nnCacheSizePowerOfTwo", -1, 48);
-
-    int nnMutexPoolSizePowerOfTwo =
-      cfg.contains("nnMutexPoolSizePowerOfTwo") ? cfg.getInt("nnMutexPoolSizePowerOfTwo", -1, 24) :
-      setupFor == SETUP_FOR_GTP ? 16 :
-      setupFor == SETUP_FOR_BENCHMARK ? 16 :
-      setupFor == SETUP_FOR_BENCHMARKNN ? 12 :
-      setupFor == SETUP_FOR_DISTRIBUTED ? 16 :
-      setupFor == SETUP_FOR_MATCH ? 17 :
-      setupFor == SETUP_FOR_ANALYSIS ? 17 :
-      cfg.getInt("nnMutexPoolSizePowerOfTwo", -1, 24);
+    const auto [nnCacheSizePowerOfTwo,nnMutexPoolSizePowerOfTwo] = loadNNCacheSizes(cfg,setupFor);
 
     // Turn what the caller knows (maxBatchSizeRequest) into a batch size the way this backend wants
     // it (NeuralNet::getBatchPolicy), rather than having every call site bake in a formula that is
@@ -505,6 +542,8 @@ SearchParams Setup::loadSingleParams(
   return paramss[0];
 }
 
+#endif
+
 static Player parsePlayer(const char* field, const string& s) {
   Player pla = C_EMPTY;
   bool suc = PlayerIO::tryParsePlayer(s,pla);
@@ -513,6 +552,25 @@ static Player parsePlayer(const char* field, const string& s) {
   return pla;
 }
 
+void Setup::loadSearchLimits(ConfigParser& cfg, const string& idxStr, SearchParams& params) {
+  const string playouts = cfg.firstFoundOrEmpty({"maxPlayouts"+idxStr,"maxPlayouts"});
+  const string visits = cfg.firstFoundOrEmpty({"maxVisits"+idxStr,"maxVisits"});
+  const string time = cfg.firstFoundOrEmpty({"maxTime"+idxStr,"maxTime"});
+  if(!playouts.empty()) params.maxPlayouts = cfg.getInt64(playouts,1,(int64_t)1 << 50);
+  if(!visits.empty()) params.maxVisits = cfg.getInt64(visits,1,(int64_t)1 << 50);
+  if(!time.empty()) params.maxTime = cfg.getDouble(time,0.0,1.0e20);
+}
+
+#ifdef KATAHEX
+vector<SearchParams> Setup::loadParams(
+  ConfigParser& cfg,
+  setup_for_t setupFor
+) {
+  constexpr bool loadSingleConfigOnly = false;
+  constexpr bool distributed = false;
+  constexpr double minUtilityStdevPrior = 0.0;
+  const BoardShape boardShape = Setup::loadBoardShape(cfg);
+#else
 vector<SearchParams> Setup::loadParams(
   ConfigParser& cfg,
   setup_for_t setupFor
@@ -537,6 +595,9 @@ vector<SearchParams> Setup::loadParams(
   bool hasHumanModel,
   bool loadSingleConfigOnly
 ) {
+  const bool distributed = setupFor == SETUP_FOR_DISTRIBUTED;
+  constexpr double minUtilityStdevPrior = 1e-8;
+#endif
 
   vector<SearchParams> paramss;
   int numBots = 1;
@@ -553,12 +614,7 @@ vector<SearchParams> Setup::loadParams(
 
     string idxStr = loadSingleConfigOnly ? "" : Global::intToString(i);
 
-    if(cfg.contains("maxPlayouts"+idxStr)) params.maxPlayouts = cfg.getInt64("maxPlayouts"+idxStr, (int64_t)1, (int64_t)1 << 50);
-    else if(cfg.contains("maxPlayouts"))   params.maxPlayouts = cfg.getInt64("maxPlayouts",        (int64_t)1, (int64_t)1 << 50);
-    if(cfg.contains("maxVisits"+idxStr)) params.maxVisits = cfg.getInt64("maxVisits"+idxStr, (int64_t)1, (int64_t)1 << 50);
-    else if(cfg.contains("maxVisits"))   params.maxVisits = cfg.getInt64("maxVisits",        (int64_t)1, (int64_t)1 << 50);
-    if(cfg.contains("maxTime"+idxStr)) params.maxTime = cfg.getDouble("maxTime"+idxStr, 0.0, 1.0e20);
-    else if(cfg.contains("maxTime"))   params.maxTime = cfg.getDouble("maxTime",        0.0, 1.0e20);
+    loadSearchLimits(cfg,idxStr,params);
 
     if(cfg.contains("maxPlayoutsPondering"+idxStr)) params.maxPlayoutsPondering = cfg.getInt64("maxPlayoutsPondering"+idxStr, (int64_t)1, (int64_t)1 << 50);
     else if(cfg.contains("maxPlayoutsPondering"))   params.maxPlayoutsPondering = cfg.getInt64("maxPlayoutsPondering",        (int64_t)1, (int64_t)1 << 50);
@@ -574,10 +630,12 @@ vector<SearchParams> Setup::loadParams(
     else if(cfg.contains("lagBuffer"))   params.lagBuffer = cfg.getDouble("lagBuffer",        0.0, 3600.0);
     else                                 params.lagBuffer = 0.0;
 
+#ifndef KATAHEX
     if(cfg.contains("searchFactorAfterOnePass"+idxStr)) params.searchFactorAfterOnePass = cfg.getDouble("searchFactorAfterOnePass"+idxStr, 0.0, 1.0);
     else if(cfg.contains("searchFactorAfterOnePass"))   params.searchFactorAfterOnePass = cfg.getDouble("searchFactorAfterOnePass",        0.0, 1.0);
     if(cfg.contains("searchFactorAfterTwoPass"+idxStr)) params.searchFactorAfterTwoPass = cfg.getDouble("searchFactorAfterTwoPass"+idxStr, 0.0, 1.0);
     else if(cfg.contains("searchFactorAfterTwoPass"))   params.searchFactorAfterTwoPass = cfg.getDouble("searchFactorAfterTwoPass",        0.0, 1.0);
+#endif
 
     if(cfg.contains("numSearchThreads"+idxStr)) params.numThreads = cfg.getInt("numSearchThreads"+idxStr, 1, 4096);
     else                                        params.numThreads = cfg.getInt("numSearchThreads",        1, 4096);
@@ -589,15 +647,23 @@ vector<SearchParams> Setup::loadParams(
     if(cfg.contains("winLossUtilityFactor"+idxStr)) params.winLossUtilityFactor = cfg.getDouble("winLossUtilityFactor"+idxStr, 0.0, 1.0);
     else if(cfg.contains("winLossUtilityFactor"))   params.winLossUtilityFactor = cfg.getDouble("winLossUtilityFactor",        0.0, 1.0);
     else                                            params.winLossUtilityFactor = 1.0;
+#ifndef KATAHEX
     if(cfg.contains("staticScoreUtilityFactor"+idxStr)) params.staticScoreUtilityFactor = cfg.getDouble("staticScoreUtilityFactor"+idxStr, 0.0, 1.0);
     else if(cfg.contains("staticScoreUtilityFactor"))   params.staticScoreUtilityFactor = cfg.getDouble("staticScoreUtilityFactor",        0.0, 1.0);
     else                                                params.staticScoreUtilityFactor = 0.1;
     if(cfg.contains("dynamicScoreUtilityFactor"+idxStr)) params.dynamicScoreUtilityFactor = cfg.getDouble("dynamicScoreUtilityFactor"+idxStr, 0.0, 1.0);
     else if(cfg.contains("dynamicScoreUtilityFactor"))   params.dynamicScoreUtilityFactor = cfg.getDouble("dynamicScoreUtilityFactor",        0.0, 1.0);
     else                                                 params.dynamicScoreUtilityFactor = 0.3;
+#endif
     if(cfg.contains("noResultUtilityForWhite"+idxStr)) params.noResultUtilityForWhite = cfg.getDouble("noResultUtilityForWhite"+idxStr, -1.0, 1.0);
     else if(cfg.contains("noResultUtilityForWhite"))   params.noResultUtilityForWhite = cfg.getDouble("noResultUtilityForWhite",        -1.0, 1.0);
     else                                               params.noResultUtilityForWhite = 0.0;
+#ifdef KATAHEX
+    if(cfg.contains("policyLocalFocusPow"+idxStr)) params.policyLocalFocusPow = cfg.getDouble("policyLocalFocusPow"+idxStr, 0.0, 3.0);
+    else if(cfg.contains("policyLocalFocusPow")) params.policyLocalFocusPow = cfg.getDouble("policyLocalFocusPow", 0.0, 3.0);
+    if(cfg.contains("policyLocalFocusDist"+idxStr)) params.policyLocalFocusDist = cfg.getDouble("policyLocalFocusDist"+idxStr, 0.5, 50.0);
+    else if(cfg.contains("policyLocalFocusDist")) params.policyLocalFocusDist = cfg.getDouble("policyLocalFocusDist", 0.5, 50.0);
+#else
     if(cfg.contains("drawEquivalentWinsForWhite"+idxStr)) params.drawEquivalentWinsForWhite = cfg.getDouble("drawEquivalentWinsForWhite"+idxStr, 0.0, 1.0);
     else if(cfg.contains("drawEquivalentWinsForWhite"))   params.drawEquivalentWinsForWhite = cfg.getDouble("drawEquivalentWinsForWhite",        0.0, 1.0);
     else                                                  params.drawEquivalentWinsForWhite = 0.5;
@@ -608,6 +674,7 @@ vector<SearchParams> Setup::loadParams(
     if(cfg.contains("dynamicScoreCenterScale"+idxStr)) params.dynamicScoreCenterScale = cfg.getDouble("dynamicScoreCenterScale"+idxStr, 0.2, 5.0);
     else if(cfg.contains("dynamicScoreCenterScale"))   params.dynamicScoreCenterScale = cfg.getDouble("dynamicScoreCenterScale",        0.2, 5.0);
     else params.dynamicScoreCenterScale = 0.75;
+#endif
 
     if(cfg.contains("cpuctExploration"+idxStr)) params.cpuctExploration = cfg.getDouble("cpuctExploration"+idxStr, 0.0, 10.0);
     else if(cfg.contains("cpuctExploration"))   params.cpuctExploration = cfg.getDouble("cpuctExploration",        0.0, 10.0);
@@ -619,15 +686,15 @@ vector<SearchParams> Setup::loadParams(
     else if(cfg.contains("cpuctExplorationBase"))   params.cpuctExplorationBase = cfg.getDouble("cpuctExplorationBase",        10.0, 100000.0);
     else                                            params.cpuctExplorationBase = 500.0;
 
-    if(cfg.contains("cpuctUtilityStdevPrior"+idxStr)) params.cpuctUtilityStdevPrior = cfg.getDouble("cpuctUtilityStdevPrior"+idxStr, 1e-8, 10.0);
-    else if(cfg.contains("cpuctUtilityStdevPrior"))   params.cpuctUtilityStdevPrior = cfg.getDouble("cpuctUtilityStdevPrior",        1e-8, 10.0);
+    if(cfg.contains("cpuctUtilityStdevPrior"+idxStr)) params.cpuctUtilityStdevPrior = cfg.getDouble("cpuctUtilityStdevPrior"+idxStr, minUtilityStdevPrior, 10.0);
+    else if(cfg.contains("cpuctUtilityStdevPrior"))   params.cpuctUtilityStdevPrior = cfg.getDouble("cpuctUtilityStdevPrior",        minUtilityStdevPrior, 10.0);
     else                                              params.cpuctUtilityStdevPrior = 0.40;
     if(cfg.contains("cpuctUtilityStdevPriorWeight"+idxStr)) params.cpuctUtilityStdevPriorWeight = cfg.getDouble("cpuctUtilityStdevPriorWeight"+idxStr, 0.0, 100.0);
     else if(cfg.contains("cpuctUtilityStdevPriorWeight"))   params.cpuctUtilityStdevPriorWeight = cfg.getDouble("cpuctUtilityStdevPriorWeight",        0.0, 100.0);
     else                                                    params.cpuctUtilityStdevPriorWeight = 2.0;
     if(cfg.contains("cpuctUtilityStdevScale"+idxStr)) params.cpuctUtilityStdevScale = cfg.getDouble("cpuctUtilityStdevScale"+idxStr, 0.0, 1.0);
     else if(cfg.contains("cpuctUtilityStdevScale"))   params.cpuctUtilityStdevScale = cfg.getDouble("cpuctUtilityStdevScale",        0.0, 1.0);
-    else                                              params.cpuctUtilityStdevScale = ((setupFor != SETUP_FOR_DISTRIBUTED && setupFor != SETUP_FOR_OTHER) ? 0.85 : 0.0);
+    else                                              params.cpuctUtilityStdevScale = ((!distributed && setupFor != SETUP_FOR_OTHER) ? 0.85 : 0.0);
 
 
     if(cfg.contains("fpuReductionMax"+idxStr)) params.fpuReductionMax = cfg.getDouble("fpuReductionMax"+idxStr, 0.0, 2.0);
@@ -638,7 +705,20 @@ vector<SearchParams> Setup::loadParams(
     else                                   params.fpuLossProp = 0.0;
     if(cfg.contains("fpuParentWeightByVisitedPolicy"+idxStr)) params.fpuParentWeightByVisitedPolicy = cfg.getBool("fpuParentWeightByVisitedPolicy"+idxStr);
     else if(cfg.contains("fpuParentWeightByVisitedPolicy"))   params.fpuParentWeightByVisitedPolicy = cfg.getBool("fpuParentWeightByVisitedPolicy");
-    else                                                      params.fpuParentWeightByVisitedPolicy = (setupFor != SETUP_FOR_DISTRIBUTED);
+    else                                                      params.fpuParentWeightByVisitedPolicy = (!distributed);
+#ifdef KATAHEX
+    // Only the selected FPU weighting mode consumes its setting.
+    if(params.fpuParentWeightByVisitedPolicy) {
+      if(cfg.contains("fpuParentWeightByVisitedPolicyPow"+idxStr)) params.fpuParentWeightByVisitedPolicyPow = cfg.getDouble("fpuParentWeightByVisitedPolicyPow"+idxStr, 0.0, 5.0);
+      else if(cfg.contains("fpuParentWeightByVisitedPolicyPow"))   params.fpuParentWeightByVisitedPolicyPow = cfg.getDouble("fpuParentWeightByVisitedPolicyPow",        0.0, 5.0);
+      else                                                         params.fpuParentWeightByVisitedPolicyPow = 2.0;
+    }
+    else {
+      if(cfg.contains("fpuParentWeight"+idxStr)) params.fpuParentWeight = cfg.getDouble("fpuParentWeight"+idxStr, 0.0, 1.0);
+      else if(cfg.contains("fpuParentWeight"))   params.fpuParentWeight = cfg.getDouble("fpuParentWeight",        0.0, 1.0);
+      else                                       params.fpuParentWeight = 0.0;
+    }
+#else
     //The search uses only one of these two, depending on fpuParentWeightByVisitedPolicy. Both are read regardless, so
     //that either can be set, for example via kata-set-param, before switching to it.
     if(cfg.contains("fpuParentWeightByVisitedPolicyPow"+idxStr)) params.fpuParentWeightByVisitedPolicyPow = cfg.getDouble("fpuParentWeightByVisitedPolicyPow"+idxStr, 0.0, 5.0);
@@ -651,13 +731,14 @@ vector<SearchParams> Setup::loadParams(
     if(cfg.contains("policyOptimism"+idxStr)) params.policyOptimism = cfg.getDouble("policyOptimism"+idxStr, 0.0, 1.0);
     else if(cfg.contains("policyOptimism"))   params.policyOptimism = cfg.getDouble("policyOptimism",        0.0, 1.0);
     else params.policyOptimism = (setupFor != SETUP_FOR_DISTRIBUTED && setupFor != SETUP_FOR_OTHER) ? 1.0 : 0.0;
+#endif
 
     if(cfg.contains("valueWeightExponent"+idxStr)) params.valueWeightExponent = cfg.getDouble("valueWeightExponent"+idxStr, 0.0, 1.0);
     else if(cfg.contains("valueWeightExponent")) params.valueWeightExponent = cfg.getDouble("valueWeightExponent", 0.0, 1.0);
     else params.valueWeightExponent = 0.25;
     if(cfg.contains("useNoisePruning"+idxStr)) params.useNoisePruning = cfg.getBool("useNoisePruning"+idxStr);
     else if(cfg.contains("useNoisePruning"))   params.useNoisePruning = cfg.getBool("useNoisePruning");
-    else                                       params.useNoisePruning = (setupFor != SETUP_FOR_DISTRIBUTED && setupFor != SETUP_FOR_OTHER);
+    else                                       params.useNoisePruning = (!distributed && setupFor != SETUP_FOR_OTHER);
     if(cfg.contains("noisePruneUtilityScale"+idxStr)) params.noisePruneUtilityScale = cfg.getDouble("noisePruneUtilityScale"+idxStr, 0.001, 10.0);
     else if(cfg.contains("noisePruneUtilityScale"))   params.noisePruneUtilityScale = cfg.getDouble("noisePruneUtilityScale", 0.001, 10.0);
     else                                              params.noisePruneUtilityScale = 0.15;
@@ -668,7 +749,11 @@ vector<SearchParams> Setup::loadParams(
 
     if(cfg.contains("useUncertainty"+idxStr)) params.useUncertainty = cfg.getBool("useUncertainty"+idxStr);
     else if(cfg.contains("useUncertainty"))   params.useUncertainty = cfg.getBool("useUncertainty");
+#ifdef KATAHEX
+    else params.useUncertainty = false;
+#else
     else                                      params.useUncertainty = (setupFor != SETUP_FOR_DISTRIBUTED && setupFor != SETUP_FOR_OTHER);
+#endif
     if(cfg.contains("uncertaintyCoeff"+idxStr)) params.uncertaintyCoeff = cfg.getDouble("uncertaintyCoeff"+idxStr, 0.0001, 1.0);
     else if(cfg.contains("uncertaintyCoeff"))   params.uncertaintyCoeff = cfg.getDouble("uncertaintyCoeff", 0.0001, 1.0);
     else                                        params.uncertaintyCoeff = 0.25;
@@ -681,10 +766,12 @@ vector<SearchParams> Setup::loadParams(
 
     if(cfg.contains("useGraphSearch"+idxStr)) params.useGraphSearch = cfg.getBool("useGraphSearch"+idxStr);
     else if(cfg.contains("useGraphSearch"))   params.useGraphSearch = cfg.getBool("useGraphSearch");
-    else                                      params.useGraphSearch = (setupFor != SETUP_FOR_DISTRIBUTED);
+    else                                      params.useGraphSearch = (!distributed);
+#ifndef KATAHEX
     if(cfg.contains("graphSearchRepBound"+idxStr)) params.graphSearchRepBound = cfg.getInt("graphSearchRepBound"+idxStr, 3, 50);
     else if(cfg.contains("graphSearchRepBound"))   params.graphSearchRepBound = cfg.getInt("graphSearchRepBound",        3, 50);
     else                                           params.graphSearchRepBound = 11;
+#endif
     if(cfg.contains("graphSearchCatchUpLeakProb"+idxStr)) params.graphSearchCatchUpLeakProb = cfg.getDouble("graphSearchCatchUpLeakProb"+idxStr, 0.0, 1.0);
     else if(cfg.contains("graphSearchCatchUpLeakProb"))   params.graphSearchCatchUpLeakProb = cfg.getDouble("graphSearchCatchUpLeakProb", 0.0, 1.0);
     else                                                  params.graphSearchCatchUpLeakProb = 0.0;
@@ -720,6 +807,10 @@ vector<SearchParams> Setup::loadParams(
     if(cfg.contains("rootNumSymmetriesToSample"+idxStr)) params.rootNumSymmetriesToSample = cfg.getInt("rootNumSymmetriesToSample"+idxStr, 1, SymmetryHelpers::NUM_SYMMETRIES);
     else if(cfg.contains("rootNumSymmetriesToSample"))   params.rootNumSymmetriesToSample = cfg.getInt("rootNumSymmetriesToSample",        1, SymmetryHelpers::NUM_SYMMETRIES);
     else                                                 params.rootNumSymmetriesToSample = 1;
+#ifdef KATAHEX
+    if(cfg.contains("rootUseCyclicSymmetries"+idxStr)) params.rootUseCyclicSymmetries = cfg.getBool("rootUseCyclicSymmetries"+idxStr);
+    else if(cfg.contains("rootUseCyclicSymmetries")) params.rootUseCyclicSymmetries = cfg.getBool("rootUseCyclicSymmetries");
+#endif
     if(cfg.contains("rootSymmetryPruning"+idxStr)) params.rootSymmetryPruning = cfg.getBool("rootSymmetryPruning"+idxStr);
     else if(cfg.contains("rootSymmetryPruning"))   params.rootSymmetryPruning = cfg.getBool("rootSymmetryPruning");
     else                                           params.rootSymmetryPruning = (setupFor == SETUP_FOR_ANALYSIS || setupFor == SETUP_FOR_GTP);
@@ -728,9 +819,11 @@ vector<SearchParams> Setup::loadParams(
     else if(cfg.contains("rootDesiredPerChildVisitsCoeff"))   params.rootDesiredPerChildVisitsCoeff = cfg.getDouble("rootDesiredPerChildVisitsCoeff",        0.0, 100.0);
     else                                                      params.rootDesiredPerChildVisitsCoeff = 0.0;
 
+#ifndef KATAHEX
     if(cfg.contains("rootPolicyOptimism"+idxStr)) params.rootPolicyOptimism = cfg.getDouble("rootPolicyOptimism"+idxStr, 0.0, 1.0);
     else if(cfg.contains("rootPolicyOptimism"))   params.rootPolicyOptimism = cfg.getDouble("rootPolicyOptimism",        0.0, 1.0);
     else params.rootPolicyOptimism = (setupFor != SETUP_FOR_DISTRIBUTED && setupFor != SETUP_FOR_OTHER) ? std::min(params.policyOptimism, 0.2) : 0.0;
+#endif
 
     if(cfg.contains("chosenMoveTemperature"+idxStr)) params.chosenMoveTemperature = cfg.getDouble("chosenMoveTemperature"+idxStr, 0.0, 5.0);
     else if(cfg.contains("chosenMoveTemperature"))   params.chosenMoveTemperature = cfg.getDouble("chosenMoveTemperature",        0.0, 5.0);
@@ -747,9 +840,11 @@ vector<SearchParams> Setup::loadParams(
       params.chosenMoveTemperatureHalflife = cfg.getDouble("chosenMoveTemperatureHalflife",        0.1, 100000.0);
     else
       params.chosenMoveTemperatureHalflife = 19;
+#ifndef KATAHEX
     if(cfg.contains("chosenMoveTemperatureOnlyBelowProb"+idxStr)) params.chosenMoveTemperatureOnlyBelowProb = cfg.getDouble("chosenMoveTemperatureOnlyBelowProb"+idxStr, 0.0, 1.0);
     else if(cfg.contains("chosenMoveTemperatureOnlyBelowProb"))   params.chosenMoveTemperatureOnlyBelowProb = cfg.getDouble("chosenMoveTemperatureOnlyBelowProb",        0.0, 1.0);
     else                                                          params.chosenMoveTemperatureOnlyBelowProb = 1.0;
+#endif
     if(cfg.contains("chosenMoveSubtract"+idxStr)) params.chosenMoveSubtract = cfg.getDouble("chosenMoveSubtract"+idxStr, 0.0, 1.0e10);
     else if(cfg.contains("chosenMoveSubtract"))   params.chosenMoveSubtract = cfg.getDouble("chosenMoveSubtract",        0.0, 1.0e10);
     else                                          params.chosenMoveSubtract = 0.0;
@@ -769,9 +864,10 @@ vector<SearchParams> Setup::loadParams(
     //For distributed and selfplay, we default to buggy LCB for the moment since it has effects on the policy training target.
     if(cfg.contains("useNonBuggyLcb"+idxStr)) params.useNonBuggyLcb = cfg.getBool("useNonBuggyLcb"+idxStr);
     else if(cfg.contains("useNonBuggyLcb"))   params.useNonBuggyLcb = cfg.getBool("useNonBuggyLcb");
-    else                                      params.useNonBuggyLcb = (setupFor != SETUP_FOR_DISTRIBUTED && setupFor != SETUP_FOR_OTHER);
+    else                                      params.useNonBuggyLcb = (!distributed && setupFor != SETUP_FOR_OTHER);
 
 
+#ifndef KATAHEX
     if(cfg.contains("rootEndingBonusPoints"+idxStr)) params.rootEndingBonusPoints = cfg.getDouble("rootEndingBonusPoints"+idxStr, -1.0, 1.0);
     else if(cfg.contains("rootEndingBonusPoints"))   params.rootEndingBonusPoints = cfg.getDouble("rootEndingBonusPoints",        -1.0, 1.0);
     else                                             params.rootEndingBonusPoints = 0.5;
@@ -792,10 +888,12 @@ vector<SearchParams> Setup::loadParams(
     else                                                       params.excludeTerritoryAdjacentToAtari = enabled_t::Auto;
     //Controlled by GTP directly, not used in any other mode
     params.avoidMYTDaggerHackPla = C_EMPTY;
+#endif
     if(cfg.contains("wideRootNoise"+idxStr)) params.wideRootNoise = cfg.getDouble("wideRootNoise"+idxStr, 0.0, 5.0);
     else if(cfg.contains("wideRootNoise"))   params.wideRootNoise = cfg.getDouble("wideRootNoise", 0.0, 5.0);
     else                                     params.wideRootNoise = (setupFor == SETUP_FOR_ANALYSIS ? Setup::DEFAULT_ANALYSIS_WIDE_ROOT_NOISE : 0.00);
 
+#ifndef KATAHEX
     if(cfg.contains("enablePassingHacks"+idxStr)) params.enablePassingHacks = cfg.getBool("enablePassingHacks"+idxStr);
     else if(cfg.contains("enablePassingHacks")) params.enablePassingHacks = cfg.getBool("enablePassingHacks");
     else params.enablePassingHacks = (setupFor == SETUP_FOR_GTP || setupFor == SETUP_FOR_ANALYSIS) ? true : false;
@@ -804,6 +902,7 @@ vector<SearchParams> Setup::loadParams(
     else if(cfg.contains("enableMorePassingHacks")) params.enableMorePassingHacks = cfg.getBool("enableMorePassingHacks");
     else params.enableMorePassingHacks = (setupFor == SETUP_FOR_GTP || setupFor == SETUP_FOR_ANALYSIS) ? true : false;
 
+#endif
     if(cfg.contains("playoutDoublingAdvantage"+idxStr)) params.playoutDoublingAdvantage = cfg.getDouble("playoutDoublingAdvantage"+idxStr,-3.0,3.0);
     else if(cfg.contains("playoutDoublingAdvantage"))   params.playoutDoublingAdvantage = cfg.getDouble("playoutDoublingAdvantage",-3.0,3.0);
     else                                                params.playoutDoublingAdvantage = 0.0;
@@ -811,6 +910,7 @@ vector<SearchParams> Setup::loadParams(
     else if(cfg.contains("playoutDoublingAdvantagePla"))   params.playoutDoublingAdvantagePla = parsePlayer("playoutDoublingAdvantagePla",cfg.getString("playoutDoublingAdvantagePla"));
     else                                                   params.playoutDoublingAdvantagePla = C_EMPTY;
 
+#ifndef KATAHEX
     {
       const string key = cfg.contains("visitCapContempt"+idxStr) ? "visitCapContempt"+idxStr : "visitCapContempt";
       if(cfg.contains(key)) params.visitCapContempt = cfg.getInt64(key, (int64_t)0, (int64_t)1 << 50);
@@ -821,6 +921,7 @@ vector<SearchParams> Setup::loadParams(
     if(cfg.contains("visitCapContemptPla"+idxStr)) params.visitCapContemptPla = parsePlayer("visitCapContemptPla",cfg.getString("visitCapContemptPla"+idxStr));
     else if(cfg.contains("visitCapContemptPla"))   params.visitCapContemptPla = parsePlayer("visitCapContemptPla",cfg.getString("visitCapContemptPla"));
     else                                           params.visitCapContemptPla = C_EMPTY;
+#endif
 
     if(cfg.contains("avoidRepeatedPatternUtility"+idxStr)) params.avoidRepeatedPatternUtility = cfg.getDouble("avoidRepeatedPatternUtility"+idxStr, -3.0, 3.0);
     else if(cfg.contains("avoidRepeatedPatternUtility"))   params.avoidRepeatedPatternUtility = cfg.getDouble("avoidRepeatedPatternUtility", -3.0, 3.0);
@@ -833,6 +934,7 @@ vector<SearchParams> Setup::loadParams(
     else
       params.nnPolicyTemperature = 1.0f;
 
+#ifndef KATAHEX
     if(cfg.contains("antiMirror"+idxStr)) params.antiMirror = cfg.getBool("antiMirror"+idxStr);
     else if(cfg.contains("antiMirror"))   params.antiMirror = cfg.getBool("antiMirror");
     else                                  params.antiMirror = false;
@@ -843,10 +945,15 @@ vector<SearchParams> Setup::loadParams(
     if(cfg.contains("ignoreAllHistory"+idxStr)) params.ignoreAllHistory = cfg.getBool("ignoreAllHistory"+idxStr);
     else if(cfg.contains("ignoreAllHistory"))   params.ignoreAllHistory = cfg.getBool("ignoreAllHistory");
     else                                        params.ignoreAllHistory = false;
+#endif
 
     if(cfg.contains("subtreeValueBiasFactor"+idxStr)) params.subtreeValueBiasFactor = cfg.getDouble("subtreeValueBiasFactor"+idxStr, 0.0, 1.0);
     else if(cfg.contains("subtreeValueBiasFactor")) params.subtreeValueBiasFactor = cfg.getDouble("subtreeValueBiasFactor", 0.0, 1.0);
+#ifdef KATAHEX
+    else params.subtreeValueBiasFactor = boardShape == BoardShape::BentY ? 0.0 : 0.45;
+#else
     else params.subtreeValueBiasFactor = 0.45;
+#endif
     if(cfg.contains("subtreeValueBiasFreeProp"+idxStr)) params.subtreeValueBiasFreeProp = cfg.getDouble("subtreeValueBiasFreeProp"+idxStr, 0.0, 1.0);
     else if(cfg.contains("subtreeValueBiasFreeProp")) params.subtreeValueBiasFreeProp = cfg.getDouble("subtreeValueBiasFreeProp", 0.0, 1.0);
     else params.subtreeValueBiasFreeProp = 0.8;
@@ -854,6 +961,7 @@ vector<SearchParams> Setup::loadParams(
     else if(cfg.contains("subtreeValueBiasWeightExponent")) params.subtreeValueBiasWeightExponent = cfg.getDouble("subtreeValueBiasWeightExponent", 0.0, 1.0);
     else params.subtreeValueBiasWeightExponent = 0.85;
 
+#ifndef KATAHEX
     if(cfg.contains("useEvalCache"+idxStr)) params.useEvalCache = cfg.getBool("useEvalCache"+idxStr);
     else if(cfg.contains("useEvalCache"))   params.useEvalCache = cfg.getBool("useEvalCache");
     else                                    params.useEvalCache = false;
@@ -861,6 +969,7 @@ vector<SearchParams> Setup::loadParams(
     if(cfg.contains("evalCacheMinVisits"+idxStr)) params.evalCacheMinVisits = cfg.getInt64("evalCacheMinVisits"+idxStr, (int64_t)1, (int64_t)1 << 50);
     else if(cfg.contains("evalCacheMinVisits"))   params.evalCacheMinVisits = cfg.getInt64("evalCacheMinVisits",        (int64_t)1, (int64_t)1 << 50);
     else                                          params.evalCacheMinVisits = 100;
+#endif
 
     if(cfg.contains("nodeTableShardsPowerOfTwo"+idxStr)) params.nodeTableShardsPowerOfTwo = cfg.getInt("nodeTableShardsPowerOfTwo"+idxStr, 8, 24);
     else if(cfg.contains("nodeTableShardsPowerOfTwo"))   params.nodeTableShardsPowerOfTwo = cfg.getInt("nodeTableShardsPowerOfTwo",        8, 24);
@@ -897,6 +1006,10 @@ vector<SearchParams> Setup::loadParams(
     else if(cfg.contains("futileVisitsThreshold"))   params.futileVisitsThreshold = cfg.getDouble("futileVisitsThreshold",0.01,1.0);
     else                                             params.futileVisitsThreshold = 0.0;
 
+#ifdef KATAHEX
+    if(cfg.contains("finishGameSearchDelayMicroseconds"+idxStr)) params.finishGameSearchDelayMicroseconds = cfg.getInt64("finishGameSearchDelayMicroseconds"+idxStr, 0, 10000000);
+    else if(cfg.contains("finishGameSearchDelayMicroseconds")) params.finishGameSearchDelayMicroseconds = cfg.getInt64("finishGameSearchDelayMicroseconds", 0, 10000000);
+#else
     // This does NOT report an error under throwHumanParsingError like the parameters below that expect a second model
     // because the user might be providing the human model as the MAIN model. In which case humanSLProfile is still a
     // valid param but the others are not.
@@ -972,6 +1085,7 @@ vector<SearchParams> Setup::loadParams(
     //On distributed, tolerate reading mutexPoolSize since older version configs use it.
     if(setupFor == SETUP_FOR_DISTRIBUTED)
       cfg.markAllKeysUsedWithPrefix("mutexPoolSize");
+#endif
 
     paramss.push_back(params);
   }
@@ -980,6 +1094,7 @@ vector<SearchParams> Setup::loadParams(
 }
 
 
+#ifndef KATAHEX
 bool Setup::maybeWarnHumanSLParams(
   const SearchParams& params,
   const NNEvaluator* nnEval,
@@ -1010,6 +1125,7 @@ bool Setup::maybeWarnHumanSLParams(
 }
 
 
+#endif
 Player Setup::parseReportAnalysisWinrates(
   ConfigParser& cfg, Player defaultPerspective
 ) {
@@ -1028,6 +1144,7 @@ Player Setup::parseReportAnalysisWinrates(
   throw StringError("Could not parse config value for reportAnalysisWinratesAs: " + sOrig);
 }
 
+#ifndef KATAHEX
 Rules Setup::loadSingleRules(
   ConfigParser& cfg,
   bool loadKomi
@@ -1105,6 +1222,7 @@ Rules Setup::loadSingleRules(
   return rules;
 }
 
+#endif
 bool Setup::loadDefaultBoardXYSize(
   ConfigParser& cfg,
   Logger& logger,
@@ -1139,15 +1257,20 @@ vector<pair<set<string>,set<string>>> Setup::getMutexKeySets() {
     std::make_pair<set<string>,set<string>>(
     {"numSearchThreads"},{"numSearchThreadsPerAnalysisThread"}
     ),
+#ifndef KATAHEX
     //whiteBonusPerHandicapStone is the legacy form of whiteHandicapBonus
     std::make_pair<set<string>,set<string>>(
     {"whiteHandicapBonus"},{"whiteBonusPerHandicapStone"}
     ),
+#endif
   };
   return mutexKeySets;
 }
 
 std::vector<std::unique_ptr<PatternBonusTable>> Setup::loadAvoidSgfPatternBonusTables(ConfigParser& cfg, Logger& logger) {
+#ifdef KATAHEX
+  const BoardShape boardShape = Setup::loadBoardShape(cfg);
+#endif
   int numBots = 1;
   if(cfg.contains("numBots"))
     numBots = cfg.getInt("numBots",1,MAX_BOT_PARAMS_FROM_CFG);
@@ -1182,7 +1305,11 @@ std::vector<std::unique_ptr<PatternBonusTable>> Setup::loadAvoidSgfPatternBonusT
         if(patternBonusTable == nullptr)
           patternBonusTable = std::make_unique<PatternBonusTable>();
         string logSource = "bot " + idxStr;
+#ifdef KATAHEX
+        patternBonusTable->avoidRepeatedSgfMoves(sgfDirs,penalty,lambda,minTurnNumber,maxFiles,allowedPlayerNames,logger,logSource,boardShape);
+#else
         patternBonusTable->avoidRepeatedSgfMoves(sgfDirs,penalty,lambda,minTurnNumber,maxFiles,allowedPlayerNames,logger,logSource);
+#endif
       }
     }
     tables.push_back(std::move(patternBonusTable));
@@ -1190,6 +1317,7 @@ std::vector<std::unique_ptr<PatternBonusTable>> Setup::loadAvoidSgfPatternBonusT
   return tables;
 }
 
+#ifndef KATAHEX
 static string boardSizeToStr(int boardXSize, int boardYSize) {
   return Global::intToString(boardXSize) + "x" + Global::intToString(boardYSize);
 }
@@ -1301,3 +1429,4 @@ std::unique_ptr<PatternBonusTable> Setup::loadAndPruneAutoPatternBonusTables(Con
   }
   return patternBonusTable;
 }
+#endif

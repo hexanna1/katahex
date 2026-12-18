@@ -6,6 +6,7 @@
 #include "../core/using.h"
 //------------------------
 
+#ifndef KATAHEX
 void Search::computeRootNNEvaluation(NNResultBuf& nnResultBuf, bool includeOwnerMap) {
   Board board = rootBoard;
   const BoardHistory& hist = rootHistory;
@@ -57,6 +58,7 @@ bool Search::needsHumanOutputInTree() const {
   );
 }
 
+#endif
 //If isReInit is false, among any threads trying to store, the first one wins
 //If isReInit is true, we always replace, even for threads that come later.
 //Returns true if a nnOutput was set where there was none before.
@@ -64,6 +66,12 @@ bool Search::initNodeNNOutput(
   SearchThread& thread, SearchNode& node,
   bool isRoot, bool skipCache, bool isReInit
 ) {
+#ifdef KATAHEX
+  MiscNNInputParams nnInputParams;
+  nnInputParams.nnPolicyTemperature = searchParams.nnPolicyTemperature;
+  nnInputParams.policyLocalFocusDist = searchParams.policyLocalFocusDist;
+  nnInputParams.policyLocalFocusPow = searchParams.policyLocalFocusPow;
+#else
   bool includeOwnerMap = isRoot || alwaysIncludeOwnerMap;
   bool antiMirrorDifficult = false;
   if(searchParams.antiMirror && mirroringPla != C_EMPTY && mirrorAdvantage >= -0.5 &&
@@ -80,12 +88,42 @@ bool Search::initNodeNNOutput(
   nnInputParams.nnPolicyTemperature = searchParams.nnPolicyTemperature;
   nnInputParams.avoidMYTDaggerHack = searchParams.avoidMYTDaggerHackPla == thread.pla;
   nnInputParams.policyOptimism = isRoot ? searchParams.rootPolicyOptimism : searchParams.policyOptimism;
+#endif
   if(searchParams.playoutDoublingAdvantage != 0) {
     Player playoutDoublingAdvantagePla = getPlayoutDoublingAdvantagePla();
     nnInputParams.playoutDoublingAdvantage = (
       getOpp(thread.pla) == playoutDoublingAdvantagePla ? -searchParams.playoutDoublingAdvantage : searchParams.playoutDoublingAdvantage
     );
   }
+#ifdef KATAHEX
+  std::shared_ptr<NNOutput>* result;
+  if(isRoot && searchParams.rootNumSymmetriesToSample > 1) {
+    vector<std::shared_ptr<NNOutput>> ptrs;
+    int numSymmetries = SymmetryHelpers::numSymmetries(thread.board.shape);
+    int numSamples = std::min(searchParams.rootNumSymmetriesToSample, numSymmetries);
+    auto symmetryIndexes = SymmetryHelpers::sampleSymmetries(
+      thread.board.shape,numSamples,searchParams.rootUseCyclicSymmetries,thread.rand
+    );
+    for(int i = 0; i<numSamples; i++) {
+      nnInputParams.symmetry = symmetryIndexes[i];
+      nnEvaluator->evaluate(
+        thread.board, thread.history, thread.pla,
+        nnInputParams,
+        thread.nnResultBuf, skipCache
+      );
+      ptrs.push_back(std::move(thread.nnResultBuf.result));
+    }
+    result = new std::shared_ptr<NNOutput>(new NNOutput(ptrs));
+  }
+  else {
+    nnEvaluator->evaluate(
+      thread.board, thread.history, thread.pla,
+      nnInputParams,
+      thread.nnResultBuf, skipCache
+    );
+    result = new std::shared_ptr<NNOutput>(std::move(thread.nnResultBuf.result));
+  }
+#else
   if(searchParams.ignoreAllHistory)
     nnInputParams.maxHistory = 0;
   else if(searchParams.ignorePreRootHistory) {
@@ -136,6 +174,8 @@ bool Search::initNodeNNOutput(
     hackNNOutputForMirror(*result);
   }
 
+#endif
+
   assert((*result)->noisedPolicyProbs == NULL);
   std::shared_ptr<NNOutput>* noisedResult = maybeAddPolicyNoiseAndTemp(thread,isRoot,result->get());
   if(noisedResult != NULL) {
@@ -151,12 +191,15 @@ bool Search::initNodeNNOutput(
   //slightly affecting the evals, but this is annoying to recompute from scratch, and on the next
   //visit updateStatsAfterPlayout should fix it all up anyways.
   if(isReInit) {
+#ifndef KATAHEX
     if(humanResult != NULL)
       node.storeHumanOutput(humanResult,thread); // ignore the wasNullBefore from this one
+#endif
     bool wasNullBefore = node.storeNNOutput(result,thread);
     return wasNullBefore;
   }
   else {
+#ifndef KATAHEX
     // Store human result first, so that the presence of the main result guarantees
     // that the human result exists in the case we have a human evaluator.
     if(humanResult != NULL) {
@@ -164,6 +207,7 @@ bool Search::initNodeNNOutput(
       if(!humanSuc)
         delete humanResult;
     }
+#endif
     bool suc = node.storeNNOutputIfNull(result);
     if(!suc)
       delete result;
@@ -190,6 +234,10 @@ bool Search::maybeRecomputeExistingNNOutput(
     uint32_t oldAge = node.nodeAge.exchange(searchNodeAge,std::memory_order_acq_rel);
     if(oldAge < searchNodeAge) {
       NNOutput* nnOutput = node.getNNOutput();
+#ifdef KATAHEX
+      assert(nnOutput != NULL);
+      if(searchParams.rootNumSymmetriesToSample > 1) {
+#else
       NNOutput* humanOutput = node.getHumanOutput();
       testAssert(nnOutput != NULL);
 
@@ -211,6 +259,7 @@ bool Search::maybeRecomputeExistingNNOutput(
         //Symmetry averaging skips the cache on its own when it does symmetry sampling without replacement
         //The optimism is part of the nn hash
         //When pre-root history is ignored at the root, maxHistory is 0 and the nn cache distinguishes 0 from nonzero.
+#endif
         const bool skipCache = false;
         initNodeNNOutput(thread,node,isRoot,skipCache,true);
         recomputeHappened = true;

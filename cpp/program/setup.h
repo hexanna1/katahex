@@ -129,6 +129,9 @@ namespace Setup {
 
   int computeDefaultEigenBackendThreads(int expectedConcurrentEvals, Logger& logger);
 
+  // Update only the limits present in the config.
+  void loadSearchLimits(ConfigParser& cfg, const std::string& idxStr, SearchParams& params);
+
   //Loads search parameters for bot from config, by bot idx.
   //Fails if no parameters are found.
   std::vector<SearchParams> loadParams(

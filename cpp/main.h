@@ -2,17 +2,24 @@
 
 namespace MainCmds {
   int analysis(const std::vector<std::string>& args);
+#ifdef KATAHEX
+  int batchrawnn(const std::vector<std::string>& args);
+#else
   int benchmark(const std::vector<std::string>& args);
   int benchmarknn(const std::vector<std::string>& args);
   int contribute(const std::vector<std::string>& args);
   int evalsgf(const std::vector<std::string>& args);
   int gatekeeper(const std::vector<std::string>& args);
   int genconfig(const std::vector<std::string>& args, const std::string& firstCommand);
+#endif
   int gtp(const std::vector<std::string>& args);
+#ifndef KATAHEX
   int tuner(const std::vector<std::string>& args);
+#endif
   int match(const std::vector<std::string>& args);
   int selfplay(const std::vector<std::string>& args);
 
+#ifndef KATAHEX
   int testgpuerror(const std::vector<std::string>& args);
   int testbackendreference(const std::vector<std::string>& args);
   int dumponnx(const std::vector<std::string>& args);
@@ -63,6 +70,7 @@ namespace MainCmds {
   int selfplaysurprisedump(const std::vector<std::string>& args);
 
   int sandbox();
+#endif
 }
 
 namespace Version {
@@ -70,6 +78,7 @@ namespace Version {
   std::string getKataGoVersionForHelp();
   std::string getKataGoVersionFullInfo();
   std::string getGitRevision();
+#ifndef KATAHEX
   std::string getGitRevisionWithBackend();
 
   //For recording in training data: the version as major * 10000 + minor * 100 + patch (11900 for 1.19.0),
@@ -79,4 +88,5 @@ namespace Version {
   //Parses "major.minor.patch" into the number above. Throws StringError on any other format, or if minor or
   //patch is 100 or more.
   int parseVersionNumberForTrainingData(const std::string& version);
+#endif
 }

@@ -286,12 +286,15 @@ struct TransformerAttentionDesc {
   int vHeadDim;
   bool useRope;
   bool learnableRope;
+  bool graphAttention;
 
   TransformerRMSNormDesc preLN;
   MatMulLayerDesc qProj;
   MatMulLayerDesc kProj;
   MatMulLayerDesc vProj;
   MatMulLayerDesc outProj;
+  MatMulLayerDesc graphBiasInput;
+  MatMulLayerDesc graphBiasOutput;
 
   // For learnable RoPE: (numKVHeads, numPairs, 2) flattened
   int ropeNumKVHeads;
@@ -302,7 +305,7 @@ struct TransformerAttentionDesc {
   float ropeTheta;
 
   TransformerAttentionDesc();
-  TransformerAttentionDesc(std::istream& in, bool binaryFloats);
+  TransformerAttentionDesc(std::istream& in, bool binaryFloats, bool isGraphAttention = false);
   TransformerAttentionDesc(TransformerAttentionDesc&& other);
 
   TransformerAttentionDesc(const TransformerAttentionDesc&) = delete;
@@ -312,6 +315,10 @@ struct TransformerAttentionDesc {
 
   int64_t getNumParameters() const;
   void releaseWeights();
+
+  // Head-major bias over the requested board's compact playable tokens.
+  std::vector<float> computeGraphBias(int tensorLen) const;
+  std::vector<float> computeDenseGraphBias(int nnXLen, int nnYLen) const;
 
   // Compute cos/sin tables for RoPE given board dimensions.
   // Output tables are indexed as:
@@ -569,6 +576,7 @@ struct ModelDesc {
   //Largest number of attention heads in any attention block, or 0 for a model without attention. A
   //backend that materializes attention scores holds batch * heads * positions^2 of them per block.
   int maxAttentionHeads() const;
+  bool hasGraphAttention() const;
   //Throws a StringError if maxBatchSize batch rows of eltsPerBatchRow elements each would exceed
   //maxElements (usually one of the limits in tensorlimits.h), naming the backend, the limiting tensor and the largest batch size that fits. Backends
   //call it at initialization for tensors whose element count their kernels or libraries limit, so that

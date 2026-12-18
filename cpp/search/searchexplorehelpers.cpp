@@ -11,10 +11,6 @@ static double cpuctExploration(double totalChildWeight, const SearchParams& sear
     searchParams.cpuctExplorationLog * log((totalChildWeight + searchParams.cpuctExplorationBase) / searchParams.cpuctExplorationBase);
 }
 
-static double cpuctExplorationHuman(double totalChildWeight, const SearchParams& searchParams) {
-  return searchParams.humanSLCpuctExploration + searchParams.humanSLCpuctPermanent * sqrt(totalChildWeight);
-}
-
 //Tiny constant to add to numerator of puct formula to make it positive
 //even when visits = 0.
 static constexpr double TOTALCHILDWEIGHT_PUCT_OFFSET = 0.01;
@@ -27,6 +23,12 @@ double Search::getExploreScaling(
     * sqrt(totalChildWeight + TOTALCHILDWEIGHT_PUCT_OFFSET)
     * parentUtilityStdevFactor;
 }
+
+#ifndef KATAHEX
+static double cpuctExplorationHuman(double totalChildWeight, const SearchParams& searchParams) {
+  return searchParams.humanSLCpuctExploration + searchParams.humanSLCpuctPermanent * sqrt(totalChildWeight);
+}
+
 double Search::getExploreScalingHuman(
   double totalChildWeight
 ) const {
@@ -34,6 +36,7 @@ double Search::getExploreScalingHuman(
     cpuctExplorationHuman(totalChildWeight, searchParams)
     * sqrt(totalChildWeight + TOTALCHILDWEIGHT_PUCT_OFFSET);
 }
+#endif
 
 double Search::getExploreSelectionValue(
   double exploreScaling,
@@ -104,9 +107,13 @@ double Search::getExploreSelectionValueOfChild(
   double exploreScaling,
   double totalChildWeight, int64_t childEdgeVisits, double fpuValue,
   double parentUtility, double parentWeightPerVisit,
+#ifdef KATAHEX
+  bool isDuringSearch, double maxChildWeight, SearchThread* thread
+#else
   bool isDuringSearch, bool antiMirror, double maxChildWeight,
   bool countEdgeVisit,
   SearchThread* thread
+#endif
 ) const {
   (void)parentUtility;
   int movePos = getPos(moveLoc);
@@ -115,8 +122,12 @@ double Search::getExploreSelectionValueOfChild(
   int32_t childVirtualLosses = child->virtualLosses.load(std::memory_order_acquire);
   int64_t childVisits = child->stats.visits.load(std::memory_order_acquire);
   double utilityAvg = child->stats.utilityAvg.load(std::memory_order_acquire);
+#ifdef KATAHEX
+  constexpr bool countEdgeVisit = true;
+#else
   double scoreMeanAvg = child->stats.scoreMeanAvg.load(std::memory_order_acquire);
   double scoreMeanSqAvg = child->stats.scoreMeanSqAvg.load(std::memory_order_acquire);
+#endif
   double childWeight;
   if(countEdgeVisit)
     childWeight = child->stats.getChildWeight(childEdgeVisits,childVisits);
@@ -133,17 +144,19 @@ double Search::getExploreSelectionValueOfChild(
   else {
     childUtility = utilityAvg;
 
+#ifndef KATAHEX
     //Tiny adjustment for passing
     double endingScoreBonus = getEndingWhiteScoreBonus(parent,moveLoc);
     if(endingScoreBonus != 0)
       childUtility += getScoreUtilityDiff(scoreMeanAvg, scoreMeanSqAvg, endingScoreBonus);
+#endif
   }
 
   //Virtual losses to direct threads down different paths
   if(childVirtualLosses > 0) {
     double virtualLossWeight = childVirtualLosses * searchParams.numVirtualLossesPerThread;
 
-    double utilityRadius = searchParams.winLossUtilityFactor + searchParams.staticScoreUtilityFactor + searchParams.dynamicScoreUtilityFactor;
+    double utilityRadius = getUtilityRangeRadius();
     double virtualLossUtility = (parent.nextPla == P_WHITE ? -utilityRadius : utilityRadius);
     double virtualLossWeightFrac = (double)virtualLossWeight / (virtualLossWeight + std::max(0.25,childWeight));
     childUtility = childUtility + (virtualLossUtility - childUtility) * virtualLossWeightFrac;
@@ -189,10 +202,12 @@ double Search::getExploreSelectionValueOfChild(
       maybeApplyWideRootNoise(childUtility, nnPolicyProb, searchParams, thread, parent);
     }
   }
+#ifndef KATAHEX
   if(isDuringSearch && antiMirror && nnPolicyProb >= 0 && countEdgeVisit) {
     maybeApplyAntiMirrorPolicy(nnPolicyProb, moveLoc, parentPolicyProbs, parent.nextPla, thread);
     maybeApplyAntiMirrorForcedExplore(childUtility, parentUtility, moveLoc, parentPolicyProbs, childWeight, totalChildWeight, parent.nextPla, thread, parent);
   }
+#endif
 
   return getExploreSelectionValue(exploreScaling,nnPolicyProb,childWeight,childUtility,parent.nextPla);
 }
@@ -238,8 +253,10 @@ double Search::getReducedPlaySelectionWeight(
   float nnPolicyProb = parentPolicyProbs[movePos];
 
   int64_t childVisits = child->stats.visits.load(std::memory_order_acquire);
+#ifndef KATAHEX
   double scoreMeanAvg = child->stats.scoreMeanAvg.load(std::memory_order_acquire);
   double scoreMeanSqAvg = child->stats.scoreMeanSqAvg.load(std::memory_order_acquire);
+#endif
   double utilityAvg = child->stats.utilityAvg.load(std::memory_order_acquire);
   double childWeight = child->stats.getChildWeight(childEdgeVisits,childVisits);
 
@@ -248,11 +265,15 @@ double Search::getReducedPlaySelectionWeight(
   if(childVisits <= 0 || childWeight <= 0.0)
     return 0;
 
+#ifndef KATAHEX
   //Tiny adjustment for passing
   double endingScoreBonus = getEndingWhiteScoreBonus(parent,moveLoc);
+#endif
   double childUtility = utilityAvg;
+#ifndef KATAHEX
   if(endingScoreBonus != 0)
     childUtility += getScoreUtilityDiff(scoreMeanAvg, scoreMeanSqAvg, endingScoreBonus);
+#endif
 
   double childWeightWeRetrospectivelyWanted = getExploreSelectionValueInverse(
     bestChildExploreSelectionValue, exploreScaling, nnPolicyProb, childUtility, parent.nextPla
@@ -309,7 +330,7 @@ double Search::getFpuValueForChildrenAssumeVisited(
   {
     double fpuReductionMax = isRoot ? searchParams.rootFpuReductionMax : searchParams.fpuReductionMax;
     double fpuLossProp = isRoot ? searchParams.rootFpuLossProp : searchParams.fpuLossProp;
-    double utilityRadius = searchParams.winLossUtilityFactor + searchParams.staticScoreUtilityFactor + searchParams.dynamicScoreUtilityFactor;
+    double utilityRadius = getUtilityRangeRadius();
 
     double reduction = fpuReductionMax * sqrt(policyProbMassVisited);
     fpuValue = pla == P_WHITE ? parentUtilityForFPU - reduction : parentUtilityForFPU + reduction;
@@ -321,6 +342,42 @@ double Search::getFpuValueForChildrenAssumeVisited(
 }
 
 
+// Sample among searchable focus moves, redirecting duplicates to their symmetry representative.
+// The game evaluator can also mask legal moves in its policy.
+Loc Search::sampleRootFocusTarget(SearchThread& thread, const float* policyProbs) const {
+  const FocusMoves* focus = rootFocus.load(std::memory_order_acquire);
+  if(focus == nullptr || !(thread.rand.nextDouble() < focus->prob))
+    return Board::NULL_LOC;
+  const std::vector<int>& rootAvoidMoveUntilByLoc = rootPla == P_BLACK ? avoidMoveUntilByLocBlack : avoidMoveUntilByLocWhite;
+  auto rootFocusTargetOf = [&](Loc loc) {
+    if(!rootHistory.isLegal(rootBoard,loc,rootPla))
+      return Board::NULL_LOC;
+    if(rootAvoidMoveUntilByLoc.size() > 0 && rootAvoidMoveUntilByLoc[loc] > 0)
+      return Board::NULL_LOC;
+    Loc target = rootSymRepresentativeLoc[loc];
+    if(target == Board::NULL_LOC || !isAllowedRootMove(target))
+      return Board::NULL_LOC;
+    if(policyProbs != nullptr && policyProbs[getPos(target)] < 0)
+      return Board::NULL_LOC;
+    return target;
+  };
+
+  std::vector<double>& cumWeights = thread.rootFocusCumWeightsBuf;
+  cumWeights.resize(focus->moves.size());
+  double cumWeight = 0.0;
+  for(size_t i = 0; i<focus->moves.size(); i++) {
+    if(rootFocusTargetOf(focus->moves[i]) != Board::NULL_LOC)
+      cumWeight += focus->weights[i];
+    cumWeights[i] = cumWeight;
+  }
+  if(cumWeight > 0.0) {
+    size_t idx = thread.rand.nextIndexCumulative(cumWeights.data(), cumWeights.size());
+    return rootFocusTargetOf(focus->moves[idx]);
+  }
+  return Board::NULL_LOC;
+}
+
+#ifndef KATAHEX
 //Select the existing child furthest behind its share of the snapshot distribution, counting virtual losses as
 //weight as in PUCT. Never creates a new child, except for a root focus target, which is weightless.
 //Sets bestChildIdx to -1 if no child has a positive share.
@@ -402,6 +459,7 @@ void Search::selectChildToMatchVisitCapSnapshot(
     }
   }
 }
+#endif
 
 void Search::selectBestChildToDescend(
   SearchThread& thread, const SearchNode& node, SearchNodeState nodeState,
@@ -413,6 +471,7 @@ void Search::selectBestChildToDescend(
   double maxSelectionValue = POLICY_ILLEGAL_SELECTION_VALUE;
   bestChildIdx = -1;
   bestChildMoveLoc = Board::NULL_LOC;
+#ifndef KATAHEX
   countEdgeVisit = true;
 
   //A focus playout selects one of the focus moves at random in proportion to its weight. See FocusMoves in search.h.
@@ -422,40 +481,13 @@ void Search::selectBestChildToDescend(
   //focus still shows up on the requested move. The target gets a selection value above every other move, so it is
   //chosen whenever it is selectable. If it is not, the playout falls through to the normal best move, still as a
   //weightless and uncounted playout.
-  bool focusPlayout = false;
-  Loc focusTarget = Board::NULL_LOC;
-  if(isRoot) {
-    const FocusMoves* focus = rootFocus.load(std::memory_order_acquire);
-    if(focus != nullptr && thread.rand.nextDouble() < focus->prob) {
-      const std::vector<int>& rootAvoidMoveUntilByLoc = rootPla == P_BLACK ? avoidMoveUntilByLocBlack : avoidMoveUntilByLocWhite;
-      auto rootFocusTargetOf = [&](Loc loc) {
-        if(!rootHistory.isLegal(rootBoard,loc,rootPla))
-          return Board::NULL_LOC;
-        if(rootAvoidMoveUntilByLoc.size() > 0 && rootAvoidMoveUntilByLoc[loc] > 0)
-          return Board::NULL_LOC;
-        Loc target = rootSymRepresentativeLoc[loc];
-        if(target == Board::NULL_LOC || !isAllowedRootMove(target))
-          return Board::NULL_LOC;
-        return target;
-      };
-
-      std::vector<double>& cumWeights = thread.rootFocusCumWeightsBuf;
-      cumWeights.resize(focus->moves.size());
-      double cumWeight = 0.0;
-      for(size_t i = 0; i<focus->moves.size(); i++) {
-        if(rootFocusTargetOf(focus->moves[i]) != Board::NULL_LOC)
-          cumWeight += focus->weights[i];
-        cumWeights[i] = cumWeight;
-      }
-      if(cumWeight > 0.0) {
-        size_t idx = thread.rand.nextIndexCumulative(cumWeights.data(), cumWeights.size());
-        focusPlayout = true;
-        focusTarget = rootFocusTargetOf(focus->moves[idx]);
-        countEdgeVisit = false;
-        thread.shouldCountPlayout = false;
-      }
-    }
+  const Loc focusTarget = isRoot ? sampleRootFocusTarget(thread,nullptr) : Board::NULL_LOC;
+  const bool focusPlayout = focusTarget != Board::NULL_LOC;
+  if(focusPlayout) {
+    countEdgeVisit = false;
+    thread.shouldCountPlayout = false;
   }
+#endif
 
   ConstSearchNodeChildrenReference children = node.getChildren(nodeState);
   int childrenCapacity = children.getCapacity();
@@ -463,11 +495,31 @@ void Search::selectBestChildToDescend(
   double policyProbMassVisited = 0.0;
   double maxChildWeight = 0.0;
   double totalChildWeight = 0.0;
+#ifndef KATAHEX
   int64_t totalChildEdgeVisits = 0;
+#endif
   const NNOutput* nnOutput = node.getNNOutput();
   assert(nnOutput != NULL);
   const float* policyProbs = nnOutput->getPolicyProbsMaybeNoised();
 
+#ifdef KATAHEX
+  const Loc focusTarget = isRoot ? sampleRootFocusTarget(thread,policyProbs) : Board::NULL_LOC;
+  countEdgeVisit = focusTarget == Board::NULL_LOC;
+
+  if(!countEdgeVisit) {
+    // Use the same insertion and retry path as PUCT, including virtual loss.
+    numChildrenFound = 0;
+    while(numChildrenFound < childrenCapacity && children[numChildrenFound].getIfAllocated() != nullptr) {
+      if(children[numChildrenFound].getMoveLocRelaxed() == focusTarget)
+        bestChildIdx = numChildrenFound;
+      numChildrenFound++;
+    }
+    if(bestChildIdx < 0)
+      bestChildIdx = numChildrenFound;
+    bestChildMoveLoc = focusTarget;
+    return;
+  }
+#else
   //Capped nodes with a snapshot match the snapshot distribution instead of following PUCT.
   if(getVisitCap(node.nextPla) > 0) {
     const VisitCapSnapshot* visitCapSnapshot = node.visitCapSnapshot.load(std::memory_order_acquire);
@@ -483,6 +535,7 @@ void Search::selectBestChildToDescend(
       return;
     }
   }
+#endif
 
   for(int i = 0; i<childrenCapacity; i++) {
     const SearchChildPointer& childPointer = children[i];
@@ -502,9 +555,12 @@ void Search::selectBestChildToDescend(
     totalChildWeight += childWeight;
     if(childWeight > maxChildWeight)
       maxChildWeight = childWeight;
+#ifndef KATAHEX
     totalChildEdgeVisits += edgeVisits;
+#endif
   }
 
+#ifndef KATAHEX
   bool useHumanSL = false;
   if(humanEvaluator != NULL &&
      (searchParams.humanSLProfile.initialized || !humanEvaluator->requiresSGFMetadata())
@@ -559,11 +615,13 @@ void Search::selectBestChildToDescend(
       }
     }
   }
+#endif
 
   //Probability mass should not sum to more than 1, giving a generous allowance
   //for floating point error.
   assert(policyProbMassVisited <= 1.0001);
 
+#ifndef KATAHEX
   //If we're doing a weightless visit, then we should redo PUCT to operate on child node weight, not child edge weight
   if(!countEdgeVisit) {
     totalChildWeight = 0.0;
@@ -584,6 +642,7 @@ void Search::selectBestChildToDescend(
         maxChildWeight = childWeight;
     }
   }
+#endif
 
   //First play urgency
   double parentUtility;
@@ -595,6 +654,9 @@ void Search::selectBestChildToDescend(
   );
 
   bool posesWithChildBuf[NNPos::MAX_NN_POLICY_SIZE] = { }; // Initialize all to false
+#ifdef KATAHEX
+  double exploreScaling = getExploreScaling(totalChildWeight, parentUtilityStdevFactor);
+#else
   bool antiMirror = searchParams.antiMirror && mirroringPla != C_EMPTY && isMirroringSinceSearchStart(thread.history,0);
 
   double exploreScaling;
@@ -602,6 +664,7 @@ void Search::selectBestChildToDescend(
     exploreScaling = getExploreScalingHuman(totalChildWeight);
   else
     exploreScaling = getExploreScaling(totalChildWeight, parentUtilityStdevFactor);
+#endif
 
   //Try all existing children
   //Also count how many children we actually find
@@ -622,12 +685,18 @@ void Search::selectBestChildToDescend(
       exploreScaling,
       totalChildWeight,childEdgeVisits,fpuValue,
       parentUtility,parentWeightPerVisit,
+#ifdef KATAHEX
+      isDuringSearch,maxChildWeight,
+#else
       isDuringSearch,antiMirror,maxChildWeight,
       countEdgeVisit,
+#endif
       &thread
     );
+#ifndef KATAHEX
     if(focusPlayout && moveLoc == focusTarget && selectionValue > POLICY_ILLEGAL_SELECTION_VALUE)
       selectionValue = ROOT_FOCUS_SELECTION_VALUE;
+#endif
     if(selectionValue > maxSelectionValue) {
       // if(child->state.load(std::memory_order_seq_cst) == SearchNode::STATE_EVALUATING) {
       //   selectionValue -= EVALUATING_SELECTION_VALUE_PENALTY;
@@ -645,6 +714,7 @@ void Search::selectBestChildToDescend(
 
   const std::vector<int>& avoidMoveUntilByLoc = thread.pla == P_BLACK ? avoidMoveUntilByLocBlack : avoidMoveUntilByLocWhite;
 
+#ifndef KATAHEX
   //Try all the things in the eval cache that are moves we haven't visited yet.
   //Use the normal new explore selection value for them but with their eval cache utility instead of FPU.
   //Might explore things out of descending policy order!
@@ -696,11 +766,14 @@ void Search::selectBestChildToDescend(
       }
     }
   }
+#endif
 
   //Try the new child with the best policy value
   Loc bestNewMoveLoc = Board::NULL_LOC;
   float bestNewNNPolicyProb = -1.0f;
+#ifndef KATAHEX
   bool focusTargetIsNewMove = false;
+#endif
   for(int movePos = 0; movePos<policySize; movePos++) {
     bool alreadyTried = posesWithChildBuf[movePos];
     if(alreadyTried)
@@ -729,12 +802,14 @@ void Search::selectBestChildToDescend(
         continue;
     }
 
+#ifndef KATAHEX
     if(antiMirror) {
       maybeApplyAntiMirrorPolicy(nnPolicyProb, moveLoc, policyProbs, node.nextPla, &thread);
     }
 
     if(focusPlayout && moveLoc == focusTarget)
       focusTargetIsNewMove = true;
+#endif
 
     if(nnPolicyProb > bestNewNNPolicyProb) {
       bestNewNNPolicyProb = nnPolicyProb;
@@ -742,11 +817,13 @@ void Search::selectBestChildToDescend(
     }
   }
   //A focus target that is a not-yet-visited move beats every existing child and every other new move.
+#ifndef KATAHEX
   if(focusTargetIsNewMove) {
     maxSelectionValue = ROOT_FOCUS_SELECTION_VALUE;
     bestChildIdx = numChildrenFound;
     bestChildMoveLoc = focusTarget;
   }
+#endif
   if(bestNewMoveLoc != Board::NULL_LOC) {
     double selectionValue = getNewExploreSelectionValue(
       node,
@@ -763,6 +840,7 @@ void Search::selectBestChildToDescend(
       bestChildMoveLoc = bestNewMoveLoc;
     }
   }
+#ifndef KATAHEX
 
   if(totalChildEdgeVisits >= 2 &&
      searchParams.enableMorePassingHacks &&
@@ -799,4 +877,5 @@ void Search::selectBestChildToDescend(
     }
   }
 
+#endif
 }

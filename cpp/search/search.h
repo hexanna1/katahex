@@ -15,7 +15,9 @@
 #include "../game/rules.h"
 #include "../neuralnet/nneval.h"
 #include "../search/analysisdata.h"
+#ifndef KATAHEX
 #include "../search/evalcache.h"
+#endif
 #include "../search/mutexpool.h"
 #include "../search/reportedsearchvalues.h"
 #include "../search/searchparams.h"
@@ -39,7 +41,9 @@ struct SubtreeValueBiasTable;
 struct SearchNodeTable;
 struct SearchNodeChildrenReference;
 struct ConstSearchNodeChildrenReference;
+#ifndef KATAHEX
 struct VisitCapSnapshot;
+#endif
 
 //Per-thread state
 struct SearchThread {
@@ -48,14 +52,18 @@ struct SearchThread {
   Player pla;
   Board board;
   BoardHistory history;
+#ifndef KATAHEX
   Hash128 graphHash;
+#endif
   //The path we trace down the graph as we do a playout
   std::unordered_set<SearchNode*> graphPath;
 
+#ifndef KATAHEX
   //Tracks whether this thread did something that "should" be counted as a playout
   //for the purpose of playout limits
   bool shouldCountPlayout;
 
+#endif
   Rand rand;
 
   NNResultBuf nnResultBuf;
@@ -88,11 +96,13 @@ struct Search {
   Player rootPla;
   Board rootBoard;
   BoardHistory rootHistory;
+#ifndef KATAHEX
   Hash128 rootGraphHash;
   //Hash of the search params, folded into the eval cache key so that cached search results are not shared
   //across different params (the eval cache persists across param changes and, in the analysis engine, is
   //shared across threads that may be running with different params). Recomputed at the start of each search.
   Hash128 evalCacheParamsHash;
+#endif
   Loc rootHintLoc;
 
   //External user-specified moves that are illegal or that should be nontrivially searched, and the number of turns for which they should
@@ -100,7 +110,9 @@ struct Search {
   //of depth that it should be banned.
   std::vector<int> avoidMoveUntilByLocBlack;
   std::vector<int> avoidMoveUntilByLocWhite;
+#ifndef KATAHEX
   bool avoidMoveUntilRescaleRoot; // When avoiding moves at the root, rescale the root policy to sum to 1.
+#endif
 
   //External user-specified moves at the root that should receive extra search. With probability prob, each playout
   //from the root is redirected into one of these moves as a weightless visit, which does not count as a visit of the
@@ -127,8 +139,9 @@ struct Search {
   //location itself unless rootSymDupLoc masks it, in which case it is the unmasked equivalent copy, or NULL_LOC
   //if there is none. Recomputed at the start of each search.
   Loc rootSymRepresentativeLoc[Board::MAX_ARR_SIZE];
-  //If rootSymmetryPruning==true, symmetries under which the root board and history are invariant, including some heuristics for ko and encore-related state.
+  //Symmetries under which the root board and history are invariant.
   std::vector<int> rootSymmetries;
+#ifndef KATAHEX
   std::vector<int> rootPruneOnlySymmetries;
 
   //Strictly pass-alive areas in the root board position
@@ -142,23 +155,28 @@ struct Search {
   double mirrorCenterSymmetryError;
 
   bool alwaysIncludeOwnerMap;
+#endif
 
   SearchParams searchParams;
   int64_t numSearchesBegun;
   uint32_t searchNodeAge;
   Player plaThatSearchIsFor;
   Player plaThatSearchIsForLastSearch;
+#ifndef KATAHEX
   //Visit cap per player that the current tree was searched with, 0 if none. Resolved at the start of each search,
   //and the tree is cleared if they change.
   int64_t visitCapForBlack;
   int64_t visitCapForWhite;
+#endif
   int64_t lastSearchNumPlayouts;
   double effectiveSearchTimeCarriedOver; //Effective search time carried over from previous moves due to ponder/tree reuse
 
   std::string randSeed;
 
+#ifndef KATAHEX
   //Contains all koHashes of positions/situations up to and including the root
   KoHashTable* rootKoHashTable;
+#endif
 
   //Precomputed distribution for downweighting child values based on their values
   DistributionTable* valueWeightDistribution;
@@ -172,8 +190,10 @@ struct Search {
   PatternBonusTable* patternBonusTable;
   std::unique_ptr<PatternBonusTable> externalPatternBonusTable;
 
+#ifndef KATAHEX
   std::shared_ptr<EvalCacheTable> evalCache;
 
+#endif
   Rand nonSearchRand; //only for use not in search, since rand isn't threadsafe
 
   //================================================================================================================
@@ -182,7 +202,9 @@ struct Search {
 
   Logger* logger;
   NNEvaluator* nnEvaluator;
+#ifndef KATAHEX
   NNEvaluator* humanEvaluator;
+#endif
   int nnXLen;
   int nnYLen;
   int policySize;
@@ -221,6 +243,7 @@ struct Search {
     Logger* logger,
     const std::string& randSeed
   );
+#ifndef KATAHEX
   Search(
     const SearchParams& params,
     NNEvaluator* nnEval,
@@ -228,6 +251,7 @@ struct Search {
     Logger* logger,
     const std::string& randSeed
   );
+#endif
   ~Search();
 
   Search(const Search&) = delete;
@@ -247,12 +271,14 @@ struct Search {
   const BoardHistory& getRootHist() const;
   Player getRootPla() const;
   Player getPlayoutDoublingAdvantagePla() const;
+#ifndef KATAHEX
   //The player capped by visitCapContempt, empty if there is no cap.
   Player getVisitCappedPla() const;
   //Visit cap in effect for nodes where pla is to move, as of the most recent search begun, 0 if none.
   inline int64_t getVisitCap(Player pla) const {
     return pla == P_BLACK ? visitCapForBlack : pla == P_WHITE ? visitCapForWhite : 0;
   }
+#endif
 
   //Get the NNPos corresponding to a loc, convenience method
   inline int getPos(Loc moveLoc) const { return NNPos::locToPos(moveLoc,rootBoard.x_size,nnXLen,nnYLen); }
@@ -260,22 +286,31 @@ struct Search {
   //Clear all results of search and sets a new position or something else
   void setPosition(Player pla, const Board& board, const BoardHistory& history);
 
+#ifndef KATAHEX
   //Makes pla the player to move by restarting the history at the current position (BoardHistory::restartWithPlayerToMove).
   //pla must not already be the player to move.
+#endif
   void setPlayerAndClearHistory(Player pla);
   void setPlayerIfNew(Player pla);
+#ifndef KATAHEX
   void setKomiIfNew(float newKomi); //Does not clear history, does clear search unless komi is equal.
+#endif
   void setRootHintLoc(Loc hintLoc);
   void setAvoidMoveUntilByLoc(const std::vector<int>& bVec, const std::vector<int>& wVec);
+#ifndef KATAHEX
   void setAvoidMoveUntilRescaleRoot(bool b);
+#endif
   //Does not clear search. Pass empty vectors to cancel any focus. Weights must be parallel to moves and positive.
   //Unlike the other setters, this is safe to call at any time, including concurrently with a running search,
   //and takes effect for subsequent playouts of that search.
   void setRootFocus(const std::vector<Loc>& moves, const std::vector<double>& weights, double prob);
+#ifndef KATAHEX
   void setAlwaysIncludeOwnerMap(bool b);
   void setRootSymmetryPruningOnly(const std::vector<int>& rootPruneOnlySymmetries);
+#endif
   void setParams(const SearchParams& params);
   void setParamsNoClearing(const SearchParams& params); //Does not clear search
+#ifndef KATAHEX
   //Resolve a false/auto/true alwaysComputePassAliveUnderSuicideRules setting against what a neural net
   //declares that it expects. Auto resolves to the net's declaration (false if nnEval is NULL).
   static bool resolveAlwaysComputePassAliveUnderSuicideRules(const SearchParams& params, const NNEvaluator* nnEval);
@@ -283,9 +318,12 @@ struct Search {
   static bool resolveExcludeTerritoryAdjacentToAtari(const SearchParams& params, const NNEvaluator* nnEval);
   //Resolve all the BoardHistoryModes settings at once.
   static BoardHistoryModes resolveHistoryModes(const SearchParams& params, const NNEvaluator* nnEval);
+#endif
   void setExternalPatternBonusTable(std::unique_ptr<PatternBonusTable>&& table);
   void setCopyOfExternalPatternBonusTable(const std::unique_ptr<PatternBonusTable>& table);
+#ifndef KATAHEX
   void setExternalEvalCache(const std::shared_ptr<EvalCacheTable>& cache);
+#endif
   void setNNEval(NNEvaluator* nnEval);
 
   //If the number of threads is reduced, this can free up some excess threads in the thread pool.
@@ -300,10 +338,11 @@ struct Search {
   //If the move is not legal for the specified player, returns false and does nothing, else returns true
   //In the case where the player was not the expected one moving next, also clears history.
   bool makeMove(Loc moveLoc, Player movePla);
+#ifndef KATAHEX
   bool makeMove(Loc moveLoc, Player movePla, bool preventEncore);
+#endif
 
-  //isLegalTolerant also specially handles players moving multiple times in a row: such a move must be legal ignoring
-  //ko on the current board, since the history is restarted before it is made.
+  //isLegalTolerant also specially handles players moving multiple times in a row.
   bool isLegalTolerant(Loc moveLoc, Player movePla) const;
   bool isLegalStrict(Loc moveLoc, Player movePla) const;
 
@@ -325,8 +364,10 @@ struct Search {
     double searchFactor
   );
 
+#ifndef KATAHEX
   //Without performing a whole search, recompute the root nn output for any root-level parameters.
 
+#endif
   //Expert manual playout-by-playout interface
   void beginSearch(bool pondering);
   bool runSinglePlayout(SearchThread& thread, double upperBoundVisitsLeft);
@@ -375,10 +416,12 @@ struct Search {
   bool getPrunedRootValues(ReportedSearchValues& values) const;
   bool getPrunedNodeValues(const SearchNode* node, ReportedSearchValues& values) const;
 
+#ifndef KATAHEX
   const SearchNode* getRootNode() const;
   const SearchNode* getChildForMove(const SearchNode* node, Loc moveLoc) const;
 
   //Same, but based only on the single raw neural net evaluation.
+#endif
   bool getRootRawNNValues(ReportedSearchValues& values) const;
   ReportedSearchValues getRootRawNNValuesRequireSuccess() const;
   bool getNodeRawNNValues(const SearchNode& node, ReportedSearchValues& values) const;
@@ -397,10 +440,12 @@ struct Search {
   void printPV(std::ostream& out, const SearchNode* node, int maxDepth) const;
   void printPVForMove(std::ostream& out, const SearchNode* node, Loc move, int maxDepth) const;
   void printTree(std::ostream& out, const SearchNode* node, const PrintTreeOptions& options, Player perspective) const;
+#ifndef KATAHEX
   void printRootPolicyMap(std::ostream& out) const;
   void printRootOwnershipMap(std::ostream& out, Player perspective) const;
   void printRootEndingScoreValueBonus(std::ostream& out) const;
 
+#endif
   //Get detailed analysis data, designed for lz-analyze and kata-analyze commands.
   void getAnalysisData(
     std::vector<AnalysisData>& buf, int minMovesToTryToGet, bool includeWeightFactors, int maxPVDepth, bool duplicateForSymmetries
@@ -431,6 +476,7 @@ struct Search {
     int maxDepth
   ) const;
 
+#ifndef KATAHEX
   //Get the ownership map averaged throughout the search tree.
   //Must have ownership present on all neural net evals.
   //Safe to call DURING search, but NOT necessarily safe to call multithreadedly when updating the root position
@@ -455,13 +501,19 @@ struct Search {
 
   std::pair<double,double> getShallowAverageShorttermWLAndScoreError(const SearchNode* node = NULL) const;
   bool getSharpScore(const SearchNode* node, double& ret) const;
+#endif
 
   //Fill json with analysis engine format information about search results
   bool getAnalysisJson(
     const Player perspective,
+#ifdef KATAHEX
+    int analysisPVLen, bool includePolicy,
+    bool includePVVisits,
+#else
     int analysisPVLen, bool preventEncore, bool includePolicy,
     bool includeOwnership, bool includeOwnershipStdev, bool includeMovesOwnership, bool includeMovesOwnershipStdev, bool includePVVisits,
     bool includeNoResultValue,
+#endif
     nlohmann::json& ret
   ) const;
 
@@ -474,8 +526,10 @@ private:
   static constexpr double POLICY_ILLEGAL_SELECTION_VALUE = -1e50;
   static constexpr double FUTILE_VISITS_PRUNE_VALUE = -1e40;
   static constexpr double EVALUATING_SELECTION_VALUE_PENALTY = 1e20;
+#ifndef KATAHEX
   //Above any other selection value, including the forced 1e20 values used for rootHintLoc and rootDesiredPerChildVisitsCoeff.
   static constexpr double ROOT_FOCUS_SELECTION_VALUE = 1e30;
+#endif
 
   //----------------------------------------------------------------------------------------
   // Dirichlet noise and temperature
@@ -496,9 +550,11 @@ private:
   //----------------------------------------------------------------------------------------
   double getResultUtility(double winlossValue, double noResultValue) const;
   double getResultUtilityFromNN(const NNOutput& nnOutput) const;
+#ifndef KATAHEX
   double getScoreUtility(double scoreMeanAvg, double scoreMeanSqAvg) const;
   double getScoreUtilityDiff(double scoreMeanAvg, double scoreMeanSqAvg, double delta) const;
   double getApproxScoreUtilityDerivative(double scoreMean) const;
+#endif
   double getUtilityFromNN(const NNOutput& nnOutput) const;
 
   //----------------------------------------------------------------------------------------
@@ -506,18 +562,31 @@ private:
   // searchhelpers.cpp
   //----------------------------------------------------------------------------------------
   bool isAllowedRootMove(Loc moveLoc) const;
+#ifndef KATAHEX
   void computeRootSymRepresentativeLocs();
+#endif
   void cleanUpOldRootFocus();
   double getPatternBonus(Hash128 patternBonusHash, Player prevMovePla) const;
+#ifndef KATAHEX
   double getEndingWhiteScoreBonus(const SearchNode& parent, Loc moveLoc) const;
   bool shouldSuppressPass(const SearchNode* n) const;
+#endif
 
   double interpolateEarly(double halflife, double earlyValue, double value) const;
+
+  double getUtilityRangeRadius() const {
+#ifdef KATAHEX
+    return searchParams.winLossUtilityFactor;
+#else
+    return searchParams.winLossUtilityFactor + searchParams.staticScoreUtilityFactor + searchParams.dynamicScoreUtilityFactor;
+#endif
+  }
 
   // LCB helpers
   void getSelfUtilityLCBAndRadius(const SearchNode& parent, const SearchNode* child, int64_t edgeVisits, Loc moveLoc, double& lcbBuf, double& radiusBuf) const;
   void getSelfUtilityLCBAndRadiusZeroVisits(double& lcbBuf, double& radiusBuf) const;
 
+#ifndef KATAHEX
   //----------------------------------------------------------------------------------------
   // Mirror handling logic
   // searchmirror.cpp
@@ -543,6 +612,7 @@ private:
     const SearchNode& parent
   ) const;
   void hackNNOutputForMirror(std::shared_ptr<NNOutput>& result) const;
+#endif
 
   //----------------------------------------------------------------------------------------
   // Recursive graph-walking and thread pooling
@@ -580,7 +650,9 @@ private:
   // Neural net queries
   // searchnnhelpers.cpp
   //----------------------------------------------------------------------------------------
+#ifndef KATAHEX
   void computeRootNNEvaluation(NNResultBuf& nnResultBuf, bool includeOwnerMap);
+#endif
   bool initNodeNNOutput(
     SearchThread& thread, SearchNode& node,
     bool isRoot, bool skipCache, bool isReInit
@@ -590,9 +662,11 @@ private:
     SearchThread& thread, SearchNode& node, bool isRoot
   );
 
+#ifndef KATAHEX
   bool needsHumanOutputAtRoot() const;
   bool needsHumanOutputInTree() const;
 
+#endif
   //----------------------------------------------------------------------------------------
   // Move selection during search
   // searchexplorehelpers.cpp
@@ -600,9 +674,11 @@ private:
   double getExploreScaling(
     double totalChildWeight, double parentUtilityStdevFactor
   ) const;
+#ifndef KATAHEX
   double getExploreScalingHuman(
     double totalChildWeight
   ) const;
+#endif
   double getExploreSelectionValue(
     double exploreScaling,
     double nnPolicyProb,
@@ -623,9 +699,13 @@ private:
     double exploreScaling,
     double totalChildWeight, int64_t childEdgeVisits, double fpuValue,
     double parentUtility, double parentWeightPerVisit,
+#ifdef KATAHEX
+    bool isDuringSearch, double maxChildWeight, SearchThread* thread
+#else
     bool isDuringSearch, bool antiMirror, double maxChildWeight,
     bool countEdgeVisit,
     SearchThread* thread
+#endif
   ) const;
   double getNewExploreSelectionValue(
     const SearchNode& parent,
@@ -650,6 +730,7 @@ private:
     double& parentUtility, double& parentWeightPerVisit, double& parentUtilityStdevFactor
   ) const;
 
+#ifndef KATAHEX
   void selectChildToMatchVisitCapSnapshot(
     const VisitCapSnapshot& snapshot, ConstSearchNodeChildrenReference children,
     const float* policyProbs, double parentWeightPerVisit, bool countEdgeVisit,
@@ -657,6 +738,8 @@ private:
     int& numChildrenFound, int& bestChildIdx, Loc& bestChildMoveLoc
   ) const;
 
+#endif
+  Loc sampleRootFocusTarget(SearchThread& thread, const float* policyProbs) const;
   void selectBestChildToDescend(
     SearchThread& thread, const SearchNode& node, SearchNodeState nodeState,
     int& numChildrenFound, int& bestChildIdx, Loc& bestChildMoveLoc, bool& countEdgeVisit,
@@ -672,9 +755,11 @@ private:
     SearchNode& node,
     double winLossValue,
     double noResultValue,
+#ifndef KATAHEX
     double scoreMean,
     double scoreMeanSq,
     double lead,
+#endif
     double weight,
     bool isTerminal,
     bool assumeNoExistingWeight
@@ -686,6 +771,7 @@ private:
   void updateStatsAfterPlayout(SearchNode& node, SearchThread& thread, bool isRoot);
   void recomputeNodeStats(SearchNode& node, SearchThread& thread, int32_t numVisitsToAdd, bool isRoot);
 
+#ifndef KATAHEX
   void adjustEvalsFromCacheHelper(
     const std::shared_ptr<EvalCacheEntry>& evalCacheEntry,
     int64_t thisNodeVisits,
@@ -697,6 +783,7 @@ private:
     double* utilityAvg
   );
 
+#endif
   void downweightBadChildrenAndNormalizeWeight(
     int numChildren,
     double currentTotalWeight,
@@ -713,10 +800,11 @@ private:
   // search.cpp
   //----------------------------------------------------------------------------------------
   uint32_t createMutexIdxForNode(SearchThread& thread) const;
-
+#ifndef KATAHEX
   // Key to look up or store a node in the eval cache so that distinct params never share cached search results.
   Hash128 getEvalCacheKey(Hash128 graphHash) const { return graphHash ^ evalCacheParamsHash; }
 
+#endif
   SearchNode* allocateOrFindNode(SearchThread& thread, Player nextPla, Loc bestChildMoveLoc, bool forceNonTerminal, Hash128 graphHash);
   void clearOldNNOutputs();
   void transferOldNNOutputs(SearchThread& thread);
@@ -728,6 +816,7 @@ private:
   // Initialization and core search logic
   // search.cpp
   //----------------------------------------------------------------------------------------
+#ifndef KATAHEX
   //Enforce the invariant that rootHistory's modes always match what searchParams and nnEvaluator
   //resolve to, regardless of any history set into this Search.
   //Clears search if this changes the modes, since all graph hashes and in-tree adjudication change.
@@ -736,10 +825,15 @@ private:
   //Copy of nnInputParams for querying humanEvaluator, overriding the featurization modes
   //with the human net's own resolution, which may differ from the modes the search is using.
   MiscNNInputParams paramsForHumanEvaluator(const MiscNNInputParams& nnInputParams) const;
+#endif
   void computeRootValues(); // Helper for begin search
+#ifndef KATAHEX
   void applyVisitCapsForSearch(); // Helper for begin search
+#endif
   void recursivelyRecomputeStats(SearchNode& node); // Helper for search initialization
+#ifndef KATAHEX
   void recursivelyRecordEvalCache(SearchNode& n);
+#endif
 
   bool playoutDescend(
     SearchThread& thread, SearchNode& node,
@@ -768,7 +862,11 @@ private:
   AnalysisData getAnalysisDataOfSingleChild(
     const SearchNode* child, int64_t edgeVisits, std::vector<Loc>& scratchLocs, std::vector<double>& scratchValues,
     Loc move, double policyProb, double fpuValue, double parentUtility, double parentWinLossValue,
+#ifdef KATAHEX
+    int maxPVDepth
+#else
     double parentScoreMean, double parentScoreStdev, double parentLead, int maxPVDepth
+#endif
   ) const;
 
   void printPV(std::ostream& out, const std::vector<Loc>& buf) const;
@@ -779,6 +877,7 @@ private:
     std::unordered_set<const SearchNode*>& graphPath
   ) const;
 
+#ifndef KATAHEX
   bool getSharpScoreHelper(
     const SearchNode* node,
     std::unordered_set<const SearchNode*>& graphPath,
@@ -820,6 +919,7 @@ private:
   ) const;
 
   void debugPrintChildrenSummary(std::ostream& out, const SearchNode& node, NNOutput* nnOutput);
+#endif
 
 };
 

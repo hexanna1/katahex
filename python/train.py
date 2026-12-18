@@ -13,9 +13,7 @@ import json
 import datetime
 from datetime import timezone
 import gc
-import shutil
 import glob
-import numpy as np
 import itertools
 import copy
 import atexit
@@ -31,7 +29,6 @@ torch._dynamo.config.recompile_limit = 32
 import torch.nn
 import torch.optim
 import torch.distributed
-import torch.multiprocessing
 from torch.nn.parallel import DistributedDataParallel
 from torch.optim.swa_utils import AveragedModel
 from torch.amp import autocast, GradScaler
@@ -42,10 +39,10 @@ from katago.train import modelconfigs
 from katago.train.model_pytorch import Model, ExtraOutputs, MetadataEncoder
 from katago.train.metrics_pytorch import Metrics
 from katago.utils.training_data_generator import TrainingDataGenerator
-from katago.train import load_model
+from katago.train import checkpoints, load_model
 from katago.train import data_processing_pytorch
 from katago.train import trainloop_helpers
-from katago.train.metrics_logging import accumulate_metrics, log_metrics, clear_metric_nonfinite
+from katago.train.metrics_logging import accumulate_metrics, accumulate_training_metrics, clear_metric_nonfinite, log_metrics, setup_training_log
 
 # Whether the validation pass may use flex attention, when the model is using it for training.
 # Set to 0 on platforms where the compiled eval-mode flex-attention graph crashes, see the
@@ -502,27 +499,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
 
     # SET UP LOGGING -------------------------------------------------------------
 
-    logging.root.handlers = []
-    if rank == 0:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(message)s",
-            handlers=[
-                logging.FileHandler(os.path.join(traindir,f"train{rank}.log"), mode="a"),
-                logging.StreamHandler()
-            ],
-        )
-    else:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(message)s",
-            handlers=[
-                logging.FileHandler(os.path.join(traindir,f"train{rank}.log"), mode="a"),
-            ],
-        )
-    np.set_printoptions(linewidth=150)
-
-    logging.info(str(sys.argv))
+    setup_training_log(traindir, rank)
 
     # FIGURE OUT MULTIGPU ------------------------------------------------------------
     if world_size > 1:
@@ -649,12 +626,6 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
 
     # LOAD MODEL ---------------------------------------------------------------------
 
-    def get_checkpoint_path():
-        return os.path.join(traindir,"checkpoint.ckpt")
-    def get_checkpoint_prev_path(i):
-        return os.path.join(traindir,f"checkpoint_prev{i}.ckpt")
-
-    NUM_SHORTTERM_CHECKPOINTS_TO_KEEP = 4
     def save(ddp_model, swa_model, optimizer, metrics_obj, running_metrics, train_state, last_val_metrics, path=None, skip_optimizer=False):
         if gnorm_stats_debug:
             logging.warning("Skipping save since debugging gnorm stats")
@@ -691,17 +662,7 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 time.sleep(1)
                 os.replace(path + ".tmp", path)
             else:
-                logging.info("Saving checkpoint: " + get_checkpoint_path())
-                for i in reversed(range(NUM_SHORTTERM_CHECKPOINTS_TO_KEEP-1)):
-                    if os.path.exists(get_checkpoint_prev_path(i)):
-                        os.replace(get_checkpoint_prev_path(i), get_checkpoint_prev_path(i+1))
-                if os.path.exists(get_checkpoint_path()):
-                    # Copy under a temporary name and rename so that a reader such as a backup
-                    # rsync never sees a partially written checkpoint_prev0.ckpt.
-                    shutil.copy(get_checkpoint_path(), get_checkpoint_prev_path(0) + ".tmp")
-                    os.replace(get_checkpoint_prev_path(0) + ".tmp", get_checkpoint_prev_path(0))
-                torch.save(state_dict, get_checkpoint_path() + ".tmp")
-                os.replace(get_checkpoint_path() + ".tmp", get_checkpoint_path())
+                checkpoints.save_latest(traindir, state_dict)
 
     def get_is_muon_suitable(group_name: str):
         if group_name == "normal" or group_name == "normal_attn" or group_name == "normal_gab" or group_name == "gab_mlp" or group_name == "tab_module":
@@ -898,25 +859,9 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
         )
 
     def load():
-        loading_initial_checkpoint = False
-        if not os.path.exists(get_checkpoint_path()) or always_initial_checkpoint:
-            if not always_initial_checkpoint:
-                logging.info("No preexisting checkpoint found at: " + get_checkpoint_path())
-                for i in range(NUM_SHORTTERM_CHECKPOINTS_TO_KEEP):
-                    if os.path.exists(get_checkpoint_prev_path(i)):
-                        raise Exception(f"No preexisting checkpoint found, but {get_checkpoint_prev_path(i)} exists, something is wrong with the training dir")
-
-            if initial_checkpoint is not None or always_initial_checkpoint:
-                if os.path.exists(initial_checkpoint):
-                    logging.info(f"Using initial checkpoint: {initial_checkpoint}")
-                    path_to_load_from = initial_checkpoint
-                    loading_initial_checkpoint = True
-                else:
-                    raise Exception(f"No preexisting checkpoint found, initial checkpoint provided is invalid: {initial_checkpoint}")
-            else:
-                path_to_load_from = None
-        else:
-            path_to_load_from = get_checkpoint_path()
+        path_to_load_from, loading_initial_checkpoint = checkpoints.select_checkpoint(
+            traindir, initial_checkpoint, always_initial=always_initial_checkpoint
+        )
 
         if path_to_load_from is None:
             logging.info("Initializing new model!")
@@ -1194,30 +1139,10 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
     logging.info(f"Model norm normal baseline: " + str(train_state["modelnorm_normal_baseline"]))
     logging.info(f"Model norm input baseline: " + str(train_state["modelnorm_input_baseline"]))
 
-    # Print all model parameters just to get a summary
-    total_num_params = 0
-    total_trainable_params = 0
-    logging.info("Parameters in model:")
-    for name, param in raw_model.named_parameters():
-        product = 1
-        for dim in param.shape:
-            product *= int(dim)
-        if param.requires_grad:
-            total_trainable_params += product
-        total_num_params += product
-        logging.info(f"{name}, {list(param.shape)}, {product} params")
-    logging.info(f"Total num params: {total_num_params}")
-    logging.info(f"Total trainable params: {total_trainable_params}")
-
+    load_model.log_model_parameters(raw_model)
     logging.info(f"Optimizer: " + train_state.get("optimizer_name","SGD"))
 
-    lookahead_cache = {}
-    if lookahead_k is not None:
-        for param_group in optimizer.param_groups:
-            for param in param_group["params"]:
-                lookahead_cache[param] = torch.zeros_like(param.data)
-                lookahead_cache[param] = lookahead_cache[param].copy_(param.data)
-        logging.info(f"Using lookahead optimizer {lookahead_alpha} {lookahead_k}")
+    lookahead = trainloop_helpers.Lookahead(optimizer, lookahead_alpha, lookahead_k)
 
     # EPOCHS AND LR ---------------------------------------------------------------------
 
@@ -1407,35 +1332,9 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 with open(trainjsonpath) as f:
                     datainfo = json.load(f)
                     train_state["window_start_data_row_idx"] = datainfo["range"][0]
-                    train_state["total_num_data_rows"] = datainfo["range"][1]
-
-                # Fill the buckets
-                if max_train_bucket_per_new_data is not None:
-                    if "train_bucket_level_at_row" not in train_state:
-                        train_state["train_bucket_level_at_row"] = train_state["total_num_data_rows"]
-                    if train_state["total_num_data_rows"] > train_state["train_bucket_level_at_row"]:
-                        new_row_count = train_state["total_num_data_rows"] - train_state["train_bucket_level_at_row"]
-                        logging.info("Advancing trainbucket row %.0f to %.0f, %.0f new rows" % (
-                            train_state["train_bucket_level_at_row"], train_state["total_num_data_rows"], new_row_count
-                        ))
-                        train_state["train_bucket_level_at_row"] = train_state["total_num_data_rows"]
-                        logging.info("Fill per data %.3f, Max bucket size %.0f" % (max_train_bucket_per_new_data, max_train_bucket_size))
-                        logging.info("Old rows in bucket: %.0f" % train_state["train_bucket_level"])
-                        train_state["train_bucket_level"] += new_row_count * max_train_bucket_per_new_data
-                        cap = max(max_train_bucket_size, samples_per_epoch)
-                        if train_state["train_bucket_level"] > cap:
-                            train_state["train_bucket_level"] = cap
-                        logging.info("New rows in bucket: %.0f" % train_state["train_bucket_level"])
-                    if train_state["total_num_data_rows"] < train_state["train_bucket_level_at_row"]:
-                        # Bucket went backward! This must be a network imported from a different run, reset the train bucket level
-                        logging.warning("Train bucket last filled at %d rows but now there are only %d rows!" % (
-                            train_state["train_bucket_level_at_row"], train_state["total_num_data_rows"]
-                        ))
-                        logging.warning("Data was deleted or this network was transplanted into a new run, resetting the train bucket fill rows")
-                        train_state["train_bucket_level_at_row"] = train_state["total_num_data_rows"]
-
-                logging.info("Train steps since last reload: %.0f -> 0" % train_state["train_steps_since_last_reload"])
-                train_state["train_steps_since_last_reload"] = 0
+                trainloop_helpers.record_shuffle(
+                    train_state, datainfo["range"][1], max_train_bucket_per_new_data, max_train_bucket_size, samples_per_epoch
+                )
 
                 # Load training data files. The generator handles all "which files have been used" and no_repeat_files semantics.
                 tdatadir = os.path.join(curdatadir,"train")
@@ -1836,15 +1735,10 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 metrics = trainloop_helpers.detensorify_metrics(metrics)
                 gnorm_watcher.observe(metrics, gnorm_cap=gnorm_cap)
 
-                if lookahead_k is not None and lookahead_print:
-                    # Only accumulate metrics when lookahead is synced if lookahead_print is True
-                    if lookahead_counter == 0:
-                        accumulate_metrics(running_metrics["sums"], running_metrics["weights"], metrics, batch_size, decay=math.exp(-0.005 * lookahead_k), new_weight=1.0)
-                    else:
-                        accumulate_metrics(running_metrics["sums"], running_metrics["weights"], metrics, batch_size, decay=1.0, new_weight=0.0)
-                else:
-                    accumulate_metrics(running_metrics["sums"], running_metrics["weights"], metrics, batch_size, decay=0.995, new_weight=1.0)
-
+                accumulate_training_metrics(
+                    running_metrics, metrics, batch_size, 0.005,
+                    lookahead_k if lookahead_print else None, lookahead_counter
+                )
 
                 if batch_count_this_epoch % print_train_loss_every_batches == 0:
 
@@ -1901,41 +1795,16 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                 if batch_count_this_epoch % 500 == 0:
                     maybe_update_brenorm_params()
 
-                # Perform lookahead
-                in_between_lookaheads = False
-                if lookahead_k is not None:
-                    lookahead_counter += 1
-                    if lookahead_counter >= lookahead_k:
-                        for param_group in optimizer.param_groups:
-                            for param in param_group["params"]:
-                                slow_param_data = lookahead_cache[param]
-                                slow_param_data.add_(param.data.detach() - slow_param_data, alpha=lookahead_alpha)
-                                param.data.copy_(slow_param_data)
-                        lookahead_counter = 0
-                        in_between_lookaheads = False
-                    else:
-                        in_between_lookaheads = True
-
-                # Perform SWA
-                if swa_model is not None and swa_scale is not None:
-                    train_state["swa_sample_accum"] += batch_size * world_size
-                    # Only snap SWA when lookahead slow params are in sync.
-                    if train_state["swa_sample_accum"] >= swa_period_samples and not in_between_lookaheads:
-                        train_state["swa_sample_accum"] = 0
-                        logging.info("Accumulating SWA")
-                        swa_model.update_parameters(raw_model)
+                lookahead_counter = lookahead.step(lookahead_counter)
+                trainloop_helpers.update_swa(
+                    swa_model, raw_model, train_state, batch_size * world_size, swa_period_samples, lookahead_counter
+                )
 
             logging.info("Finished training subepoch!")
 
         # END SUB EPOCH LOOP ------------
 
-        # Discard the gradient updates from the leftover batches in the sub epoch from lookahead.
-        # This wastes a very tiny bit, but makes it so that we can be in sync and deterministic on ends of subepochs/epochs.
-        if lookahead_k is not None:
-            for param_group in optimizer.param_groups:
-                for param in param_group["params"]:
-                    slow_param_data = lookahead_cache[param]
-                    param.data.copy_(slow_param_data)
+        lookahead.restore()
 
         # Incremented on every rank, not just rank 0, so that the counter stays in sync across DDP
         # processes. Under -lr-cycle-* the counter determines the LR, and all ranks must apply the
@@ -2053,24 +1922,13 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
                     logging.info("Skipping export model this time")
 
             if not no_export and is_time_to_export and not skip_export_this_time and exportdir is not None and not gnorm_stats_debug:
-                # Export a model for testing, unless somehow it already exists
-                modelname = "%s-s%d-d%d" % (
-                    exportprefix,
-                    train_state["global_step_samples"],
-                    train_state["total_num_data_rows"],
-                )
-                savepath = os.path.join(exportdir,modelname)
-                savepathtmp = os.path.join(exportdir,modelname+".tmp")
-                if os.path.exists(savepath):
-                    logging.info("NOT saving model, already exists at: " + savepath)
-                else:
-                    os.mkdir(savepathtmp)
-                    logging.info("SAVING MODEL FOR EXPORT TO: " + savepath)
-                    # skip_optimizer: export only needs weights, and this save runs on
-                    # rank 0 only so it must not trigger the optimizer-state collective.
-                    save(ddp_model, swa_model, optimizer, metrics_obj, running_metrics, train_state, last_val_metrics, path=os.path.join(savepathtmp,"model.ckpt"), skip_optimizer=True)
+                def write_export(path):
+                    # Only rank zero exports. Do not trigger the optimizer-state collective.
+                    save(ddp_model, swa_model, optimizer, metrics_obj, running_metrics, train_state,
+                         last_val_metrics, path=path, skip_optimizer=True)
                     time.sleep(2)
-                    os.rename(savepathtmp,savepath)
+
+                checkpoints.queue_export(exportdir, exportprefix, train_state, write_export)
 
         # Rejoin all ranks before the final save. The save below is called by every rank and,
         # with a sharded optimizer like Muon, performs a collective (state_dict_for_checkpoint's
@@ -2106,40 +1964,5 @@ def _main_impl(rank: int, world_size: int, args, multi_gpu_device_ids, readpipes
 
 
 if __name__ == "__main__":
-    multi_gpus = args["multi_gpus"]
-    num_gpus_used = 1
-    multi_gpu_device_ids = []
-    if multi_gpus is not None:
-        for piece in multi_gpus.split(","):
-            piece = piece.strip()
-            multi_gpu_device_ids.append(int(piece))
-        num_gpus_used = len(multi_gpu_device_ids)
-    else:
-        multi_gpu_device_ids = [0]
-
     make_dirs(args)
-
-    readpipes = []
-    writepipes = []
-
-    if num_gpus_used > 1:
-        torch.multiprocessing.set_start_method("spawn")
-
-        world_size = num_gpus_used
-        barrier = torch.multiprocessing.Barrier(num_gpus_used)
-
-        for i in range(world_size - 1):
-            rpipe, wpipe = torch.multiprocessing.Pipe()
-            readpipes.append(rpipe)
-            writepipes.append(wpipe)
-
-        torch.multiprocessing.spawn(
-            main,
-            nprocs=num_gpus_used,
-            args=(world_size, args, multi_gpu_device_ids, readpipes, writepipes, barrier)
-        )
-    else:
-        rank = 0
-        world_size = 1
-        barrier = None
-        main(rank, world_size, args, multi_gpu_device_ids, readpipes, writepipes, barrier)
+    trainloop_helpers.launch_workers(main, args)

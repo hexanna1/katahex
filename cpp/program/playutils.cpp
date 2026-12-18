@@ -7,6 +7,7 @@
 
 using namespace std;
 
+#ifndef KATAHEX
 static int getDefaultMaxExtraBlack(double sqrtBoardArea) {
   if(sqrtBoardArea <= 10.00001)
     return 0;
@@ -106,10 +107,13 @@ void PlayUtils::setKomiWithNoise(const ExtraBlackAndKomi& extraBlackAndKomi, Boa
 }
 
 
+#endif
 Loc PlayUtils::chooseRandomLegalMove(const Board& board, const BoardHistory& hist, Player pla, Rand& gameRand, Loc banMove) {
   int numLegalMoves = 0;
   Loc locs[Board::MAX_ARR_SIZE];
+#ifndef KATAHEX
   testAssert(pla == hist.presumedNextMovePla);
+#endif
   for(Loc loc = 0; loc < Board::MAX_ARR_SIZE; loc++) {
     if(hist.isLegal(board,loc,pla) && loc != banMove) {
       locs[numLegalMoves] = loc;
@@ -123,6 +127,7 @@ Loc PlayUtils::chooseRandomLegalMove(const Board& board, const BoardHistory& his
   return Board::NULL_LOC;
 }
 
+#ifndef KATAHEX
 int PlayUtils::chooseRandomLegalMoves(const Board& board, const BoardHistory& hist, Player pla, Rand& gameRand, Loc* buf, int len) {
   int numLegalMoves = 0;
   Loc locs[Board::MAX_ARR_SIZE];
@@ -144,6 +149,7 @@ int PlayUtils::chooseRandomLegalMoves(const Board& board, const BoardHistory& hi
 }
 
 
+#endif
 Loc PlayUtils::chooseRandomPolicyMove(
   const NNOutput* nnOutput, const Board& board, const BoardHistory& hist, Player pla, Rand& gameRand, double temperature, bool allowPass, Loc banMove
 ) {
@@ -153,7 +159,9 @@ Loc PlayUtils::chooseRandomPolicyMove(
   int numLegalMoves = 0;
   double relProbs[NNPos::MAX_NN_POLICY_SIZE];
   int locs[NNPos::MAX_NN_POLICY_SIZE];
+#ifndef KATAHEX
   testAssert(pla == hist.presumedNextMovePla);
+#endif
   for(int pos = 0; pos<NNPos::MAX_NN_POLICY_SIZE; pos++) {
     Loc loc = NNPos::posToLoc(pos,board.x_size,board.y_size,nnXLen,nnYLen);
     if((loc == Board::PASS_LOC && !allowPass) || loc == banMove)
@@ -183,6 +191,11 @@ Loc PlayUtils::getGameInitializationMove(
   const Search* searcher = (pla == P_BLACK ? botB : botW);
   NNEvaluator* nnEval = searcher->nnEvaluator;
   MiscNNInputParams nnInputParams;
+#ifdef KATAHEX
+  nnInputParams.policyLocalFocusDist = searcher->searchParams.policyLocalFocusDist;
+  nnInputParams.policyLocalFocusPow = searcher->searchParams.policyLocalFocusPow;
+  nnEval->evaluate(board,hist,pla,nnInputParams,buf,false);
+#else
   nnInputParams.drawEquivalentWinsForWhite = searcher->searchParams.drawEquivalentWinsForWhite;
   //Featurize for this bot's net the way that bot's own searches would, even if the game-level history
   //carries different BoardHistoryModes.
@@ -191,6 +204,7 @@ Loc PlayUtils::getGameInitializationMove(
   nnInputParams.excludeTerritoryAdjAtariOverride =
     Search::resolveExcludeTerritoryAdjacentToAtari(searcher->searchParams, nnEval) ? 1 : 0;
   nnEval->evaluate(board,hist,pla,nnInputParams,buf,false,false);
+#endif
   std::shared_ptr<NNOutput> nnOutput = std::move(buf.result);
 
   vector<Loc> locs;
@@ -202,7 +216,9 @@ Loc PlayUtils::getGameInitializationMove(
   testAssert(nnXLen > 0 && nnXLen < 100); //Just a sanity check to make sure no other crazy values have snuck in
   testAssert(nnYLen > 0 && nnYLen < 100); //Just a sanity check to make sure no other crazy values have snuck in
   int policySize = NNPos::getPolicySize(nnXLen,nnYLen);
+#ifndef KATAHEX
   testAssert(pla == hist.presumedNextMovePla);
+#endif
   for(int movePos = 0; movePos<policySize; movePos++) {
     Loc moveLoc = NNPos::posToLoc(movePos,board.x_size,board.y_size,nnXLen,nnYLen);
     double policyProb = nnOutput->policyProbs[movePos];
@@ -233,6 +249,13 @@ Loc PlayUtils::getGameInitializationMove(
 //and add entropy
 void PlayUtils::initializeGameUsingPolicy(
   Search* botB, Search* botW, Board& board, BoardHistory& hist, Player& pla,
+#ifdef KATAHEX
+  Rand& gameRand, double avgPolicyInitMoveNum, double temperature
+) {
+  NNResultBuf buf;
+  const double mean = avgPolicyInitMoveNum - 2.0 * board.movenum;
+  int numInitialMovesToPlay = std::max(0,(int)floor(gameRand.nextExponential() * mean));
+#else
   Rand& gameRand, bool doEndGameIfAllPassAlive,
   double proportionOfBoardArea, double policyInitGammaShape, double temperature
 ) {
@@ -252,23 +275,31 @@ void PlayUtils::initializeGameUsingPolicy(
   }
 
   testAssert(numInitialMovesToPlay >= 0);
+#endif
   for(int i = 0; i<numInitialMovesToPlay; i++) {
     Loc loc = getGameInitializationMove(botB, botW, board, hist, pla, buf, gameRand, temperature);
 
     //Make the move!
     assert(hist.isLegal(board,loc,pla));
+#ifdef KATAHEX
+    hist.makeBoardMoveAssumeLegal(board,loc,pla);
+#else
     hist.makeBoardMoveAssumeLegal(board,loc,pla,NULL);
+#endif
     pla = getOpp(pla);
 
     //Rarely, playing the random moves out this way will end the game
+#ifndef KATAHEX
     if(doEndGameIfAllPassAlive)
       hist.endGameIfAllPassAlive(board);
+#endif
     if(hist.isGameFinished)
       break;
   }
 }
 
 
+#ifndef KATAHEX
 //Place black handicap stones, free placement
 //Does NOT switch the initial player of the board history to white
 void PlayUtils::playExtraBlack(
@@ -346,6 +377,7 @@ void PlayUtils::placeFixedHandicap(Board& board, int n) {
   else { ASSERT_UNREACHABLE; }
 }
 
+#endif
 double PlayUtils::getHackedLCBForWinrate(const Search* search, const AnalysisData& data, Player pla) {
   double winrate = 0.5 * (1.0 + data.winLossValue);
   //Super hacky - in KataGo, lcb is on utility (i.e. also weighting score), not winrate, but if you're using
@@ -354,8 +386,10 @@ double PlayUtils::getHackedLCBForWinrate(const Search* search, const AnalysisDat
   //by how much winrate is supposed to matter relative to score.
   double radiusScaleHackFactor = search->searchParams.winLossUtilityFactor / (
     search->searchParams.winLossUtilityFactor +
+#ifndef KATAHEX
     search->searchParams.staticScoreUtilityFactor +
     search->searchParams.dynamicScoreUtilityFactor +
+#endif
     1.0e-20 //avoid divide by 0
   );
   //Also another factor of 0.5 because winrate goes from only 0 to 1 instead of -1 to 1 when it's part of utility
@@ -364,6 +398,7 @@ double PlayUtils::getHackedLCBForWinrate(const Search* search, const AnalysisDat
   return lcb;
 }
 
+#ifndef KATAHEX
 float PlayUtils::roundAndClipKomi(double unrounded, const Board& board) {
   //Just in case, make sure komi is reasonable
   float range = NNPos::KOMI_CLIP_RADIUS + board.x_size * board.y_size;
@@ -670,6 +705,7 @@ float PlayUtils::computeLead(
 }
 
 
+#endif
 double PlayUtils::getSearchFactor(
   double searchFactorWhenWinningThreshold,
   double searchFactorWhenWinning,
@@ -695,6 +731,7 @@ double PlayUtils::getSearchFactor(
   return searchFactor;
 }
 
+#ifndef KATAHEX
 vector<double> PlayUtils::computeOwnership(
   Search* bot,
   const Board& board,
@@ -1047,6 +1084,20 @@ PlayUtils::BenchmarkResults PlayUtils::benchmarkSearchOnPositionsAndPrint(
 }
 
 
+#endif
+
+bool PlayUtils::shouldResign(Player pla, const vector<double>& winLossValues, double threshold, int consecutiveTurns) {
+  if(winLossValues.size() < consecutiveTurns)
+    return false;
+  for(int i = 0; i<consecutiveTurns; i++) {
+    double winLoss = winLossValues[winLossValues.size()-1-i];
+    Player resigningPla = winLoss < threshold ? P_WHITE : winLoss > -threshold ? P_BLACK : C_EMPTY;
+    if(resigningPla != pla)
+      return false;
+  }
+  return true;
+}
+
 void PlayUtils::printGenmoveLog(
   ostream& out,
   const Search* search,
@@ -1071,9 +1122,11 @@ void PlayUtils::printGenmoveLog(
     out << "PlayoutDoublingAdvantage: " << (
       search->getRootPla() == getOpp(search->getPlayoutDoublingAdvantagePla()) ?
       -search->searchParams.playoutDoublingAdvantage : search->searchParams.playoutDoublingAdvantage) << endl;
+#ifndef KATAHEX
   if(search->searchParams.visitCapContempt > 0)
     out << "VisitCapContempt: " << search->searchParams.visitCapContempt
         << " (capped player " << PlayerIO::playerToString(search->getVisitCappedPla()) << ")" << endl;
+#endif
   out << "PV: ";
   search->printPV(out, search->rootNode, 25);
   out << "\n";
@@ -1084,6 +1137,7 @@ void PlayUtils::printGenmoveLog(
     search->printTree(out, search->rootNode, treeOptions,perspective);
 }
 
+#ifndef KATAHEX
 Rules PlayUtils::genRandomRules(Rand& rand) {
   vector<int> allowedKoRules = { Rules::KO_SIMPLE, Rules::KO_POSITIONAL, Rules::KO_SITUATIONAL };
   vector<int> allowedScoringRules = { Rules::SCORING_AREA, Rules::SCORING_TERRITORY };
@@ -1303,3 +1357,4 @@ std::shared_ptr<NNOutput> PlayUtils::getFullSymmetryNNOutput(
   std::shared_ptr<NNOutput> result(new NNOutput(ptrs));
   return result;
 }
+#endif

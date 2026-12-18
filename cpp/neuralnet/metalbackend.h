@@ -118,12 +118,7 @@ struct ComputeContext {
    */
   bool padBatch;
 
-  /**
-   * @brief True only when every configured device is METAL_MUX_ANE, so no
-   * MPSGraph (GPU) handle will ever read modelDesc weights. Gates the call to
-   * ModelDesc::releaseWeights() so a mixed GPU+ANE config can never free live
-   * weights.
-   */
+  // An ANE-only context rejects requests for a GPU handle.
   bool aneOnly = false;
 
   /**
@@ -197,22 +192,14 @@ struct ComputeHandle {
    */
   bool maskIdentityChecked = false;
 
-  // Weight-release safety is guaranteed by ComputeContext::aneOnly, NOT by the
-  // declaration order below: within a single ComputeHandle exactly one handle is
-  // built (the two paths are mutually exclusive on gpuIdx, enforced by the
-  // ctor's exactly-one check), and releaseWeights() only ever fires on an
-  // aneOnly context, where no MPSGraph handle is built for any thread.
-  // That said, keep mpsGraphOnlyHandle declared before coremlOnlyHandle. C++
-  // initializes members in DECLARATION order, so createMPSGraphHandleIfNeeded
-  // (which reads modelDesc weights via modelDescToSwift) is sequenced before
-  // createCoreMLOnlyHandleIfNeeded (which may call modelDesc.releaseWeights()).
-  // This ordering is belt-and-suspenders that preserves the natural read-then-
-  // release sequence should the aneOnly invariant ever be weakened; don't rely
-  // on it as the primary guarantee, but don't reorder it either.
-  /**
-   * @brief The MPSGraph-only handle instance from Swift (GPU-only mode).
-   */
-  swift::Optional<MPSGraphModelHandle> mpsGraphOnlyHandle;
+  // Game handles can build the fallback graph lazily, so the loaded model
+  // owns the descriptor weights for the lifetime of all its handles.
+#ifdef KATAHEX_NATIVE
+  using GraphHandle = KataGoSwift::GameMetalHandle;
+#else
+  using GraphHandle = KataGoSwift::MPSGraphModelHandle;
+#endif
+  swift::Optional<GraphHandle> mpsGraphOnlyHandle;
 
   /**
    * @brief The CoreML-only handle instance from Swift (ANE mode).

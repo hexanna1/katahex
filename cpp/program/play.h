@@ -15,6 +15,9 @@
 #include "../search/searchparams.h"
 #include "../program/playsettings.h"
 
+#ifdef KATAHEX
+#include <optional>
+#else
 struct InitialPosition {
   Board board;
   BoardHistory hist;
@@ -52,21 +55,28 @@ struct ExtraBlackAndKomi {
   bool allowInteger = true;
   bool interpZero = false;
 };
-
+#endif
 struct OtherGameProperties {
   bool isSgfPos = false;
+#ifdef KATAHEX
+  // A caller-supplied match opening is complete, including an empty prefix.
+  bool hasCompleteOpening = false;
+#else
   bool isHintPos = false;
   bool allowPolicyInit = true;
   //Start position that asked to start exactly as given, with no random policy moves or cleanup-training start.
   bool isExactStart = false;
   bool isFork = false;
   bool isHintFork = false;
+#endif
 
   int hintTurn = -1;
   Hash128 hintPosHash;
   Loc hintLoc = Board::NULL_LOC;
 
+#ifndef KATAHEX
   double trainingWeight = 1.0;
+#endif
 
   //Note: these two behave slightly differently than the ones in searchParams - as properties for the whole
   //game, they make the playouts *actually* vary instead of only making the neural net think they do.
@@ -77,13 +87,24 @@ struct OtherGameProperties {
 //Object choosing random initial rules and board sizes for games. Threadsafe.
 class GameInitializer {
  public:
+#ifdef KATAHEX
+  GameInitializer(ConfigParser& cfg, Logger& logger, const std::optional<std::string>& randSeed);
+#else
   GameInitializer(ConfigParser& cfg, Logger& logger);
   GameInitializer(ConfigParser& cfg, Logger& logger, const std::string& randSeed);
   ~GameInitializer();
-
+#endif
   GameInitializer(const GameInitializer&) = delete;
   GameInitializer& operator=(const GameInitializer&) = delete;
 
+#ifdef KATAHEX
+  // Selfplay also randomizes the search parameters for the game.
+  void createGame(
+    Board& board, Player& pla, BoardHistory& hist, SearchParams& params,
+    const PlaySettings& playSettings, OtherGameProperties& otherGameProps,
+    const Sgf::PositionSample* startPosSample
+  );
+#else
   //Initialize everything for a new game with random rules, unless initialPosition is provided, in which case it uses
   //those rules (possibly with noise to the komi given in that position)
   //Also, mutates params to randomize appropriate things like utilities, but does NOT fill in all the settings.
@@ -129,12 +150,24 @@ class GameInitializer {
   ) const;
 
   std::vector<std::pair<int,int>> getAllowedBSizes() const;
+#endif
   int getMinBoardXSize() const;
   int getMinBoardYSize() const;
   int getMaxBoardXSize() const;
   int getMaxBoardYSize() const;
 
  private:
+  void setBoardSizeLimits();
+  void loadStartAndHintPositions(ConfigParser& cfg, Logger& logger);
+  const Sgf::PositionSample* sampleStartOrHint();
+#ifdef KATAHEX
+  void initializePosition(
+    Board& board, Player& pla, BoardHistory& hist,
+    const PlaySettings& playSettings,
+    OtherGameProperties& otherGameProps,
+    const Sgf::PositionSample* startPosSample
+  );
+#else
   void initShared(ConfigParser& cfg, Logger& logger);
   void createGameSharedUnsynchronized(
     Board& board, Player& pla, BoardHistory& hist,
@@ -146,9 +179,13 @@ class GameInitializer {
     const BoardHistoryModes& gameHistoryModes
   );
   Rules createRulesUnsynchronized();
-
+#endif
   std::mutex createGameMutex;
   Rand rand;
+#ifdef KATAHEX
+  BoardShape boardShape;
+  double allowRectangleProb;
+#else
   Logger* startPosRulesLogger;
 
   std::vector<std::string> allowedKoRuleStrs;
@@ -160,10 +197,19 @@ class GameInitializer {
   std::vector<int> allowedKoRules;
   std::vector<int> allowedScoringRules;
   std::vector<int> allowedTaxRules;
-
+#endif
   std::vector<std::pair<int,int>> allowedBSizes;
   std::vector<double> allowedBSizeRelProbs;
 
+#ifdef KATAHEX
+  double noResultRandRadius;
+
+  double policyLocalFocusProb;
+  double policyLocalFocusPowAvg;
+  double policyLocalFocusDistAvg;
+  double policyLocalFocusPowStdev;
+  double policyLocalFocusDistStdev;
+#else
   float komiMean;
   float komiStdev;
   double komiAllowIntegerProb;
@@ -182,7 +228,7 @@ class GameInitializer {
   int numExtraBlackFixed;
   double noResultStdev;
   double drawRandRadius;
-
+#endif
   std::vector<Sgf::PositionSample> startPoses;
   std::vector<double> startPosCumProbs;
   double startPosesProb;
@@ -237,7 +283,12 @@ class MatchPairer {
   const std::vector<std::string> botNames;
   const std::vector<NNEvaluator*> nnEvals;
   const std::vector<SearchParams> baseParamss;
-  const std::vector<std::pair<int,int>> matchupsPerRound;
+  std::vector<std::pair<int,int>> matchupsPerRound;
+#ifdef KATAHEX
+  std::vector<int> blackPriority;
+  int matchRepFactor = 1;
+  int repsOfLastMatchup = 0;
+#endif
 
   std::vector<std::pair<int,int>> nextMatchups;
   Rand rand;
@@ -255,6 +306,26 @@ class MatchPairer {
 //Functions to run a single game or other things
 namespace Play {
 
+#ifdef KATAHEX
+  using AfterInitialization = std::function<void(const MatchPairer::BotSpec&, Search*)>;
+  using OnEachMove = std::function<void(
+    const Board&, const BoardHistory&, Player, Loc, const std::vector<double>& winLossValues,
+    const std::vector<double>& drawValues, const Search*
+  )>;
+
+  // A new evaluator replaces the evaluator in both bot specs.
+  std::unique_ptr<FinishedGameData> runGame(
+    const Board& startBoard, Player pla, const BoardHistory& startHist,
+    MatchPairer::BotSpec& botSpecB, MatchPairer::BotSpec& botSpecW,
+    const std::string& searchRandSeed, bool clearBotBeforeSearch,
+    Logger& logger, bool logSearchInfo, bool logMoves,
+    int maxMovesPerGame, const std::function<bool()>& shouldStop,
+    const WaitableFlag* shouldPause,
+    const PlaySettings& playSettings, const OtherGameProperties& otherGameProps,
+    Rand& gameRand, const std::function<NNEvaluator*()>& checkForNewNNEval,
+    const AfterInitialization& afterInitialization, const OnEachMove& onEachMove
+  );
+#else
   //In the case where checkForNewNNEval is provided, will MODIFY the provided botSpecs with any new nneval!
   FinishedGameData* runGame(
     const Board& startBoard, Player pla, const BoardHistory& startHist, ExtraBlackAndKomi extraBlackAndKomi,
@@ -306,7 +377,7 @@ namespace Play {
     ForkData* forkData,
     const OtherGameProperties& otherGameProps
   );
-
+#endif
   //If allowDirectPolicyMoves and node is the root with no children, the target is the raw policy instead of
   //failing an assert. Only appropriate where a target with no search improvement over the raw policy is acceptable.
   //If the search also uses a human SL model with humanSLChosenMoveProp > 0, allowDirectPolicyMoves additionally
@@ -332,13 +403,20 @@ class GameRunner {
   int maxMovesPerGame;
   bool clearBotBeforeSearch;
   PlaySettings playSettings;
+#ifdef KATAHEX
+  GameInitializer gameInit;
+
+public:
+  GameRunner(ConfigParser& cfg, PlaySettings playSettings, Logger& logger);
+  GameRunner(ConfigParser& cfg, const std::optional<std::string>& gameInitRandSeed, PlaySettings settings, Logger& logger);
+#else
   GameInitializer* gameInit;
 
 public:
   GameRunner(ConfigParser& cfg, const PlaySettings& playSettings, Logger& logger);
   GameRunner(ConfigParser& cfg, const std::string& gameInitRandSeed, const PlaySettings& fModes, Logger& logger);
   ~GameRunner();
-
+#endif
   //Will return NULL if stopped before the game completes. The caller is responsible for freeing the data
   //if it isn't NULL.
   //afterInitialization can be used to run any post-initialization configuration on the search
@@ -346,18 +424,25 @@ public:
     const std::string& seed,
     const MatchPairer::BotSpec& botSpecB,
     const MatchPairer::BotSpec& botSpecW,
+#ifndef KATAHEX
     ForkData* forkData,
+#endif
     const Sgf::PositionSample* startPosSample,
     Logger& logger,
     const std::function<bool()>& shouldStop,
     const WaitableFlag* shouldPause,
     const std::function<NNEvaluator*()>& checkForNewNNEval,
+#ifdef KATAHEX
+    const Play::AfterInitialization& afterInitialization,
+    const Play::OnEachMove& onEachMove
+#else
     const std::function<void(const MatchPairer::BotSpec&, Search*)>& afterInitialization,
     const std::function<void(const Board&, const BoardHistory&, Player, Loc, const std::vector<double>&, const std::vector<double>&, const std::vector<double>&, const Search*)>& onEachMove,
     //If true, the caller has already decided which fork to play, if any (chosenFork, possibly NULL), and runGame
     //does not take a fork from forkData itself. Ownership of chosenFork passes to runGame.
     bool callerChoseFork = false,
     const InitialPosition* chosenFork = NULL
+#endif
   );
 
   const GameInitializer* getGameInitializer() const;

@@ -1397,7 +1397,10 @@ __kernel void scaledDotProductAttention(
   int seqLen,
   int numHeads,
   int numKVHeads,
-  float scale                  // 1/sqrt(headDim)
+  float scale,                 // 1/sqrt(headDim)
+  __global const float* graphBias,
+  int hasGraphBias,
+  int joinedQKV
 ) {
   const int localIdx = get_local_id(0);   // 0..ATTN_BLOCK_Q-1
   const int qBlockStart = get_group_id(0) * (ATTN_BLOCK_Q * Q_PER_THREAD);
@@ -1406,7 +1409,16 @@ __kernel void scaledDotProductAttention(
   const int n = bh / numHeads;
   const int h = bh % numHeads;
   const int kvh = h / (numHeads / numKVHeads);
-  const int kvBase = n * numKVHeads + kvh;
+  int qBase = bh, kvBase = n * numKVHeads + kvh;
+  if(joinedQKV) {
+    const int qChannels = numHeads * ATTN_HEAD_DIM;
+    const int kChannels = numKVHeads * ATTN_HEAD_DIM;
+    const int row = n * (qChannels + kChannels + numKVHeads * ATTN_V_HEAD_DIM);
+    Q += (row + h * ATTN_HEAD_DIM) * seqLen;
+    K += (row + qChannels + kvh * ATTN_HEAD_DIM) * seqLen;
+    V += (row + qChannels + kChannels + kvh * ATTN_V_HEAD_DIM) * seqLen;
+    qBase = kvBase = 0;
+  }
 
   // Local memory for K and V tiles
   __local float kTile[ATTN_BLOCK_KV * ATTN_HEAD_DIM];
@@ -1427,7 +1439,7 @@ __kernel void scaledDotProductAttention(
       qMask[qi] = LOAD(mask, n * seqLen + qPos);
       if(qMask[qi] != 0.0f) {
         for(int d = 0; d < ATTN_HEAD_DIM; d++) {
-          q[qi * ATTN_HEAD_DIM + d] = LOAD(Q, (bh * ATTN_HEAD_DIM + d) * seqLen + qPos);
+          q[qi * ATTN_HEAD_DIM + d] = LOAD(Q, (qBase * ATTN_HEAD_DIM + d) * seqLen + qPos);
         }
       }
     }
@@ -1492,6 +1504,8 @@ __kernel void scaledDotProductAttention(
             dot += q[qi * ATTN_HEAD_DIM + d] * kTile[tileK * ATTN_HEAD_DIM + d];
           }
           dot *= scale;
+          if(hasGraphBias)
+            dot += graphBias[(h*seqLen+qPos)*seqLen+kvStart+tileK];
 
           // Online softmax update
           float newMax = fmax(runningMax[qi], dot);
@@ -1562,7 +1576,10 @@ __kernel void scaledDotProductAttentionNaive(
   int seqLen,
   int numHeads,
   int numKVHeads,
-  float scale                  // 1/sqrt(headDim)
+  float scale,                 // 1/sqrt(headDim)
+  __global const float* graphBias,
+  int hasGraphBias,
+  int joinedQKV
 ) {
   const int qPos = get_global_id(0);
   const int bh = get_global_id(1);  // batch * numHeads + head
@@ -1570,7 +1587,16 @@ __kernel void scaledDotProductAttentionNaive(
   const int n = bh / numHeads;
   const int h = bh % numHeads;
   const int kvh = h / (numHeads / numKVHeads);
-  const int kvBase = n * numKVHeads + kvh;
+  int qBase = bh, kvBase = n * numKVHeads + kvh;
+  if(joinedQKV) {
+    const int qChannels = numHeads * ATTN_HEAD_DIM;
+    const int kChannels = numKVHeads * ATTN_HEAD_DIM;
+    const int row = n * (qChannels + kChannels + numKVHeads * ATTN_V_HEAD_DIM);
+    Q += (row + h * ATTN_HEAD_DIM) * seqLen;
+    K += (row + qChannels + kvh * ATTN_HEAD_DIM) * seqLen;
+    V += (row + qChannels + kChannels + kvh * ATTN_V_HEAD_DIM) * seqLen;
+    qBase = kvBase = 0;
+  }
 
   if(qPos >= seqLen)
     return;
@@ -1586,7 +1612,7 @@ __kernel void scaledDotProductAttentionNaive(
   // Load query vector into private registers
   float q[ATTN_HEAD_DIM];
   for(int d = 0; d < ATTN_HEAD_DIM; d++) {
-    q[d] = LOAD(Q, (bh * ATTN_HEAD_DIM + d) * seqLen + qPos);
+    q[d] = LOAD(Q, (qBase * ATTN_HEAD_DIM + d) * seqLen + qPos);
   }
 
   // Online softmax: iterate over all key positions
@@ -1609,6 +1635,8 @@ __kernel void scaledDotProductAttentionNaive(
       dot += q[d] * kVal;
     }
     dot *= scale;
+    if(hasGraphBias)
+      dot += graphBias[(h*seqLen+qPos)*seqLen+kPos];
 
     // Online softmax update
     float newMax = fmax(runningMax, dot);
@@ -1664,13 +1692,103 @@ __kernel void transformerSwiGLU(
 )%%";
 
 //.
-string OpenCLKernels::xgemmDirect =
+static const char directGemmShared[] =
 #include "../external/clblast/common.opencl"
 #include "../external/clblast/xgemm_direct_part1.opencl"
 #include "../external/clblast/xgemm_direct_part2.opencl"
+;
+
+static const char directGemmTiles[] =
 #include "../external/clblast/xgemm_direct_part3.opencl"
+;
+
+string OpenCLKernels::xgemmDirect = string(directGemmShared) + directGemmTiles +
 #include "../external/clblast/xgemm_direct_batched.opencl"
 ;
+
+namespace OpenCLKernels {
+string transformerProjection();
+}
+
+string OpenCLKernels::transformerProjection() {
+  return string(directGemmShared) + R"CLC(
+#define TRANSFORMER_PROJECTION
+#define EPILOGUE_RESIDUAL 0
+#define EPILOGUE_ROPE 1
+#define EPILOGUE_SWIGLU 2
+
+typedef struct {
+  __global const float* cosine;
+  __global const float* sine;
+  int queryHeads;
+  int keyHeads;
+  int headDim;
+  int learnable;
+  int epilogue;
+} TransformerProjection;
+
+INLINE_FUNC void StoreTransformerProjection(
+    __global float* output, const float* tile, int spatialStart, int channelStart,
+    int spatialSize, int channels, int stride, int offset, TransformerProjection p) {
+  if(p.epilogue == EPILOGUE_RESIDUAL) {
+    #pragma unroll
+    for(int c = 0; c < NWID; c++) {
+      #pragma unroll
+      for(int s = 0; s < MWID; s++) {
+        const int spatial = spatialStart + s, channel = channelStart + c;
+        if(spatial < spatialSize && channel < channels)
+          output[offset + channel * stride + spatial] += tile[c * MWID + s];
+      }
+    }
+    return;
+  }
+
+#if NWID % 2 == 0
+  #pragma unroll
+  for(int c = 0; c < NWID; c += 2) {
+    #pragma unroll
+    for(int s = 0; s < MWID; s++) {
+      const int spatial = spatialStart + s, channel = channelStart + c;
+      if(spatial >= spatialSize || channel + 1 >= channels) continue;
+      const float even = tile[c * MWID + s], odd = tile[(c + 1) * MWID + s];
+      if(p.epilogue == EPILOGUE_ROPE) {
+        const int head = channel / p.headDim;
+        const int index = offset + channel * stride + spatial;
+        if(head < p.queryHeads + p.keyHeads) {
+          const int keyHead = head < p.queryHeads ? head * p.keyHeads / p.queryHeads : head - p.queryHeads;
+          const int group = p.learnable ? keyHead : 0;
+          const int phase = ((group * p.headDim + channel % p.headDim) / 2) * stride + spatial;
+          output[index] = even * p.cosine[phase] - odd * p.sine[phase];
+          output[index + stride] = even * p.sine[phase] + odd * p.cosine[phase];
+        } else {
+          output[index] = even;
+          output[index + stride] = odd;
+        }
+      } else {
+        output[offset + (channel / 2) * stride + spatial] = (even / (1.0f + exp(-even))) * odd;
+      }
+    }
+  }
+#endif
+}
+)CLC" + directGemmTiles + R"CLC(
+__kernel __attribute__((reqd_work_group_size(MDIMCD, NDIMCD, 1)))
+void transformerProjection(
+    int spatial, int channels, int inputs, __global const realstoreMD* restrict input,
+    __global const realstoreND* restrict weights, __global realstore* output,
+    __global const float* cosine, __global const float* sine, int queryHeads, int keyHeads,
+    int headDim, int learnable, int epilogue) {
+  const int batch = get_group_id(2);
+  const int outChannels = epilogue == EPILOGUE_SWIGLU ? channels / 2 : channels;
+  const TransformerProjection projection = {cosine, sine, queryHeads, keyHeads, headDim, learnable, epilogue};
+  __local real a[WGD * (WGD + PADA)];
+  __local real b[WGD * (WGD + PADB)];
+  XgemmDirect(spatial, channels, inputs, 1, 0, input, spatial * inputs * batch, spatial,
+              weights, 0, channels, output, spatial * outChannels * batch, spatial,
+              a, b, 0, 0, 0, 0, 0, projection);
+}
+)CLC";
+}
 
 string OpenCLKernels::xgemm =
 "#define ROUTINE_GEMMBATCHED\n"

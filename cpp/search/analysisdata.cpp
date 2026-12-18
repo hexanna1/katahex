@@ -10,19 +10,25 @@ AnalysisData::AnalysisData()
    radius(0.0),
    utility(0.0),
    resultUtility(0.0),
+#ifndef KATAHEX
    scoreUtility(0.0),
+#endif
    winLossValue(0.0),
    noResultValue(0.0),
    policyPrior(0.0),
+#ifndef KATAHEX
    scoreMean(0.0),
    scoreStdev(0.0),
    lead(0.0),
+#endif
    ess(0.0),
    weightFactor(0.0),
    weightSum(0.0),
    weightSqSum(0.0),
    utilitySqAvg(0.0),
+#ifndef KATAHEX
    scoreMeanSqAvg(0.0),
+#endif
    childVisits(0),
    childWeightSum(0.0),
    order(0),
@@ -34,6 +40,7 @@ AnalysisData::AnalysisData()
    node(NULL)
 {}
 
+#ifndef KATAHEX
 AnalysisData::AnalysisData(const AnalysisData& other)
   :move(other.move),
    numVisits(other.numVisits),
@@ -171,6 +178,7 @@ AnalysisData& AnalysisData::operator=(AnalysisData&& other) noexcept {
   return *this;
 }
 
+#endif
 bool operator<(const AnalysisData& a0, const AnalysisData& a1) {
   // Sort all 0-visit moves to the end.
   if(a0.numVisits > 0 && a1.numVisits == 0)
@@ -187,11 +195,16 @@ bool operator<(const AnalysisData& a0, const AnalysisData& a1) {
     return true;
   if(a0.numVisits < a1.numVisits)
     return false;
+#ifdef KATAHEX
+  // Report focused moves ahead of unsearched policy suggestions.
+  if((a0.childVisits > 0) != (a1.childVisits > 0))
+    return a0.childVisits > 0;
+#endif
   // Then just by raw policy
-  else
-    return a0.policyPrior > a1.policyPrior;
+  return a0.policyPrior > a1.policyPrior;
 }
 
+#ifndef KATAHEX
 bool AnalysisData::pvContainsPass() const {
   for(int i = 0; i<pv.size(); i++)
     if(pv[i] == Board::PASS_LOC)
@@ -199,6 +212,7 @@ bool AnalysisData::pvContainsPass() const {
   return false;
 }
 
+#endif
 void AnalysisData::writePV(std::ostream& out, const Board& board) const {
   for(int j = 0; j<pv.size(); j++) {
     if(j > 0)
@@ -223,6 +237,7 @@ void AnalysisData::writePVEdgeVisits(std::ostream& out) const {
 }
 
 //Includes the move that ends the phase, the same as writePVUpToPhaseEnd.
+#ifndef KATAHEX
 int AnalysisData::getPVLenUpToPhaseEnd(const Board& initialBoard, const BoardHistory& initialHist, Player initialPla) const {
   Board board(initialBoard);
   BoardHistory hist(initialHist);
@@ -285,3 +300,4 @@ void AnalysisData::writePVEdgeVisitsUpToPhaseEnd(std::ostream& out, const Board&
       break;
   }
 }
+#endif

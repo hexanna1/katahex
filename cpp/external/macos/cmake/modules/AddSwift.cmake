@@ -52,11 +52,13 @@ function(_swift_generate_cxx_header target header)
 
   set(_AllSources $<PATH:ABSOLUTE_PATH,$<TARGET_PROPERTY:${target},SOURCES>,${CMAKE_CURRENT_SOURCE_DIR}>)
   set(_SwiftSources $<FILTER:${_AllSources},INCLUDE,\\.swift$>)
+  set(_SwiftDefinitions $<TARGET_PROPERTY:${target},COMPILE_DEFINITIONS>)
   add_custom_command(OUTPUT ${header_path}
     DEPENDS ${_SwiftSources}
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     COMMAND
       ${CMAKE_Swift_COMPILER} -typecheck
+      "$<$<BOOL:${_SwiftDefinitions}>:-D$<JOIN:${_SwiftDefinitions},$<SEMICOLON>-D>>"
       ${ARG_SEARCH_PATHS}
       ${_SwiftSources}
       ${SDK_FLAGS}

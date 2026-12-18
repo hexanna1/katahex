@@ -13,7 +13,9 @@
 #include "../program/setup.h"
 #include "../program/playutils.h"
 #include "../program/play.h"
+#ifndef KATAHEX
 #include "../tests/tests.h"
+#endif
 #include "../command/commandline.h"
 #include "../main.h"
 
@@ -36,8 +38,10 @@ static const vector<string> knownCommands = {
   "clear_board",
   "set_position",
   "komi",
+#ifndef KATAHEX
   //GTP extension - get KataGo's current komi setting
   "get_komi",
+#endif
   "play",
   "undo",
 
@@ -47,28 +51,44 @@ static const vector<string> knownCommands = {
   "kata-set-rules",
 
   //Get or change a few limited params dynamically
+#ifndef KATAHEX
   "kata-get-models",
+#endif
   "kata-get-param",
+#ifndef KATAHEX
   "kata-get-params",
+#endif
   "kata-set-param",
+#ifndef KATAHEX
   "kata-set-params",
+#endif
   "kata-list-params",
+#ifndef KATAHEX
   "kgs-rules",
+#endif
 
   "genmove",
+#ifndef KATAHEX
   "kata-search", //Doesn't actually make the move
   "kata-search_cancellable", //Doesn't actually make the move, also any command or newline cancels the search.
 
+#endif
   "genmove_debug", //Prints additional info to stderr
+#ifdef KATAHEX
+  "search_debug", //Prints additional info to stderr, doesn't actually make the move
+#else
   "kata-search_debug", //Prints additional info to stderr, doesn't actually make the move
+#endif
 
   //Clears neural net cached evaluations and bot search tree, allows fresh randomization
   "clear_cache",
 
   "showboard",
+#ifndef KATAHEX
   "fixed_handicap",
   "place_free_handicap",
   "set_free_handicap",
+#endif
 
   "time_settings",
   "kgs-time_settings",
@@ -77,9 +97,11 @@ static const vector<string> knownCommands = {
   "kata-list_time_settings",
   "kata-time_settings",
 
+#ifndef KATAHEX
   "final_score",
   "final_status_list",
 
+#endif
   "loadsgf",
   "printsgf",
 
@@ -87,20 +109,26 @@ static const vector<string> knownCommands = {
   // "genmove_analyze",
   "lz-genmove_analyze",
   "kata-genmove_analyze",
+#ifndef KATAHEX
   "kata-search_analyze",  //Doesn't actually make the move
   "kata-search_analyze_cancellable",  //Doesn't actually make the move, also any command or newline cancels the search.
+#endif
   // "analyze",
   "lz-analyze",
   "kata-analyze",
 
   //Display raw neural net evaluations
   "kata-raw-nn",
+#ifndef KATAHEX
   "kata-raw-human-nn",
+#endif
 
   //Misc other stuff
   "cputime",
   "gomill-cpu_time",
+#ifndef KATAHEX
   "kata-benchmark",
+#endif
 
   //Some debug commands
   "kata-debug-print-tc",
@@ -110,6 +138,7 @@ static const vector<string> knownCommands = {
   "stop",
 };
 
+#ifndef KATAHEX
 //Commands that do not need the bot to match a replay of the game record when a search for the player not to move has
 //restarted its history (see GTPEngine::botRestartedForPla). Searches and moves handle that state themselves, so that a
 //repeated search for the same player can reuse its tree. The rest never read the game. Every other command starts by
@@ -151,6 +180,7 @@ static const vector<string> commandsNotNeedingBotSync = {
   "stop",
 };
 
+#endif
 static bool tryParseLoc(const string& s, const Board& b, Loc& loc) {
   return Location::tryOfString(s,b,loc);
 }
@@ -210,6 +240,112 @@ static int parseByoYomiPeriods(const vector<string>& args, int argIdx) {
   return byoYomiPeriods;
 }
 
+static void printRawPolicy(ostream& out, const Board& board, const NNOutput* nnOutput) {
+  out << "policy" << endl;
+  for(int y = 0; y<board.y_size; y++) {
+    for(int x = 0; x<board.x_size; x++) {
+      int pos = NNPos::xyToPos(x,y,nnOutput->nnXLen);
+      float prob = nnOutput->policyProbs[pos];
+      if(prob < 0)
+        out << "    NAN ";
+      else
+        out << Global::strprintf("%8.6f ", prob);
+    }
+    out << endl;
+  }
+  out << "policyPass ";
+  {
+    int pos = NNPos::locToPos(Board::PASS_LOC,board.x_size,nnOutput->nnXLen,nnOutput->nnYLen);
+    float prob = nnOutput->policyProbs[pos];
+    if(prob < 0)
+      out << "    NAN "; // Probably shouldn't ever happen for pass unles the rules change, but we handle it anyways
+    else
+      out << Global::strprintf("%8.6f ", prob);
+    out << endl;
+  }
+}
+
+struct AnalyzeArgs {
+  bool analyzing = false;
+  bool lz = false;
+  bool kata = false;
+  int minMoves = 0;
+  int maxMoves = 10000000;
+#ifndef KATAHEX
+  bool showRootInfo = false;
+  bool showOwnership = false;
+  bool showOwnershipStdev = false;
+  bool showMovesOwnership = false;
+  bool showMovesOwnershipStdev = false;
+#endif
+  bool showPVVisits = false;
+  bool showPVEdgeVisits = false;
+#ifndef KATAHEX
+  bool showNoResultValue = false;
+#endif
+  double secondsPerReport = TimeControls::UNLIMITED_TIME_DEFAULT;
+  vector<int> avoidMoveUntilByLocBlack;
+  vector<int> avoidMoveUntilByLocWhite;
+  vector<Loc> focusMoves;
+  vector<double> focusWeights;
+  double focusProb = 0.0;
+};
+
+struct GenmoveArgs {
+  double searchFactorWhenWinningThreshold;
+  double searchFactorWhenWinning;
+  bool ogsChatToStderr;
+  bool allowResignation;
+  double resignThreshold;
+  int resignConsecTurns;
+  bool logSearchInfo;
+  bool debug;
+#ifndef KATAHEX
+  enabled_t cleanupBeforePass;
+  enabled_t friendlyPass;
+  double resignMinScoreDifference;
+  double resignMinMovesPerBoardArea;
+  bool logSearchInfoForChosenMove;
+  PrintTreeOptions logSearchTreeOptions;
+#endif
+};
+
+static void writeAnalysisPV(
+  ostream& out, const AnalysisData& data, const Board& board, const AnalyzeArgs& args,
+  [[maybe_unused]] const Search* stopAtPhaseEnd = nullptr
+) {
+  out << " order " << data.order;
+  out << " pv ";
+#ifndef KATAHEX
+  if(stopAtPhaseEnd != nullptr && data.pvContainsPass()) {
+    const BoardHistory& hist = stopAtPhaseEnd->getRootHist();
+    Player pla = stopAtPhaseEnd->getRootPla();
+    data.writePVUpToPhaseEnd(out,board,hist,pla);
+    if(args.showPVVisits) {
+      out << " pvVisits ";
+      data.writePVVisitsUpToPhaseEnd(out,board,hist,pla);
+    }
+    if(args.showPVEdgeVisits) {
+      out << " pvEdgeVisits ";
+      data.writePVEdgeVisitsUpToPhaseEnd(out,board,hist,pla);
+    }
+    return;
+  }
+#endif
+  data.writePV(out,board);
+  if(args.showPVVisits) {
+    out << " pvVisits ";
+    data.writePVVisits(out);
+  }
+  if(args.showPVEdgeVisits) {
+    out << " pvEdgeVisits ";
+    data.writePVEdgeVisits(out);
+  }
+}
+
+#ifdef KATAHEX
+#include "../../games/command/gtpengine.inc"
+#else
 //Assumes that stones are worth 15 points area and 14 points territory, and that 7 komi is fair.
 //Black's opening moves count as extra stones even if hist does not count them as handicap, since they are on the
 //board either way, but white is credited only with the handicap bonus that hist actually gives.
@@ -981,45 +1117,6 @@ struct GTPEngine {
     bot->ponder(searchFactor);
   }
 
-  struct GenmoveArgs {
-    double searchFactorWhenWinningThreshold;
-    double searchFactorWhenWinning;
-    enabled_t cleanupBeforePass;
-    enabled_t friendlyPass;
-    bool ogsChatToStderr;
-    bool allowResignation;
-    double resignThreshold;
-    int resignConsecTurns;
-    double resignMinScoreDifference;
-    double resignMinMovesPerBoardArea;
-    bool logSearchInfo;
-    bool logSearchInfoForChosenMove;
-    PrintTreeOptions logSearchTreeOptions;
-    bool debug;
-  };
-
-  struct AnalyzeArgs {
-    bool analyzing = false;
-    bool lz = false;
-    bool kata = false;
-    int minMoves = 0;
-    int maxMoves = 10000000;
-    bool showRootInfo = false;
-    bool showOwnership = false;
-    bool showOwnershipStdev = false;
-    bool showMovesOwnership = false;
-    bool showMovesOwnershipStdev = false;
-    bool showPVVisits = false;
-    bool showPVEdgeVisits = false;
-    bool showNoResultValue = false;
-    double secondsPerReport = TimeControls::UNLIMITED_TIME_DEFAULT;
-    vector<int> avoidMoveUntilByLocBlack;
-    vector<int> avoidMoveUntilByLocWhite;
-    vector<Loc> focusMoves;
-    vector<double> focusWeights;
-    double focusProb = 0.0;
-  };
-
   void filterZeroVisitMoves(const AnalyzeArgs& args, vector<AnalysisData>& buf) {
     //Avoid printing moves that have 0 visits, unless we need them
     //These should already be sorted so that 0-visit moves only appear at the end.
@@ -1064,26 +1161,7 @@ struct GTPEngine {
           cout << " winrate " << round(winrate * 10000.0);
           cout << " prior " << round(data.policyPrior * 10000.0);
           cout << " lcb " << round(lcb * 10000.0);
-          cout << " order " << data.order;
-          cout << " pv ";
-          if(preventEncore && data.pvContainsPass())
-            data.writePVUpToPhaseEnd(cout,board,search->getRootHist(),search->getRootPla());
-          else
-            data.writePV(cout,board);
-          if(args.showPVVisits) {
-            cout << " pvVisits ";
-            if(preventEncore && data.pvContainsPass())
-              data.writePVVisitsUpToPhaseEnd(cout,board,search->getRootHist(),search->getRootPla());
-            else
-              data.writePVVisits(cout);
-          }
-          if(args.showPVEdgeVisits) {
-            cout << " pvEdgeVisits ";
-            if(preventEncore && data.pvContainsPass())
-              data.writePVEdgeVisitsUpToPhaseEnd(cout,board,search->getRootHist(),search->getRootPla());
-            else
-              data.writePVEdgeVisits(cout);
-          }
+          writeAnalysisPV(cout,data,board,args,preventEncore ? search : nullptr);
         }
         cout << endl;
       };
@@ -1166,26 +1244,7 @@ struct GTPEngine {
           out << " weight " << data.childWeightSum;
           if(data.isSymmetryOf != Board::NULL_LOC)
             out << " isSymmetryOf " << Location::toString(data.isSymmetryOf,board);
-          out << " order " << data.order;
-          out << " pv ";
-          if(preventEncore && data.pvContainsPass())
-            data.writePVUpToPhaseEnd(out,board,search->getRootHist(),search->getRootPla());
-          else
-            data.writePV(out,board);
-          if(args.showPVVisits) {
-            out << " pvVisits ";
-            if(preventEncore && data.pvContainsPass())
-              data.writePVVisitsUpToPhaseEnd(out,board,search->getRootHist(),search->getRootPla());
-            else
-              data.writePVVisits(out);
-          }
-          if(args.showPVEdgeVisits) {
-            out << " pvEdgeVisits ";
-            if(preventEncore && data.pvContainsPass())
-              data.writePVEdgeVisitsUpToPhaseEnd(out,board,search->getRootHist(),search->getRootPla());
-            else
-              data.writePVEdgeVisits(out);
-          }
+          writeAnalysisPV(out,data,board,args,preventEncore ? search : nullptr);
           vector<double> movesOwnership, movesOwnershipStdev;
           if(args.showMovesOwnershipStdev) {
             tuple<vector<double>,vector<double>> movesOwnershipAverageAndStdev;
@@ -1831,74 +1890,6 @@ struct GTPEngine {
     return isAlive;
   }
 
-  string rawNNBrief(const std::vector<Loc>& branch, int whichSymmetry) {
-    if(nnEval == NULL)
-      return "";
-    ostringstream out;
-
-    Player pla = bot->getRootPla();
-    Board board = bot->getRootBoard();
-    BoardHistory hist = bot->getRootHist();
-
-    Player prevPla = pla;
-    Board prevBoard = board;
-    BoardHistory prevHist = hist;
-    Loc prevLoc = Board::NULL_LOC;
-
-    for(Loc loc: branch) {
-      prevPla = pla;
-      prevBoard = board;
-      prevHist = hist;
-      prevLoc = loc;
-      bool suc = hist.makeBoardMoveTolerant(board, loc, pla, false);
-      if(!suc)
-        return "illegal move sequence";
-      pla = getOpp(pla);
-    }
-
-    string policyStr = "Policy: ";
-    string wlStr = "White winloss: ";
-    string leadStr = "White lead: ";
-
-    for(int symmetry = 0; symmetry < SymmetryHelpers::NUM_SYMMETRIES; symmetry++) {
-      if(whichSymmetry == NNInputs::SYMMETRY_ALL || whichSymmetry == symmetry) {
-        {
-          MiscNNInputParams nnInputParams;
-          nnInputParams.playoutDoublingAdvantage =
-            (analysisParams.playoutDoublingAdvantagePla == C_EMPTY || analysisParams.playoutDoublingAdvantagePla == pla) ?
-            analysisParams.playoutDoublingAdvantage : -analysisParams.playoutDoublingAdvantage;
-          nnInputParams.symmetry = symmetry;
-
-          NNResultBuf buf;
-          bool skipCache = true;
-          bool includeOwnerMap = false;
-          nnEval->evaluate(board,hist,pla,&analysisParams.humanSLProfile,nnInputParams,buf,skipCache,includeOwnerMap);
-
-          NNOutput* nnOutput = buf.result.get();
-          wlStr += Global::strprintf("%.2fc ", 100.0 * (nnOutput->whiteWinProb - nnOutput->whiteLossProb));
-          leadStr += Global::strprintf("%.2f ", nnOutput->whiteLead);
-        }
-        if(prevLoc != Board::NULL_LOC) {
-          MiscNNInputParams nnInputParams;
-          nnInputParams.playoutDoublingAdvantage =
-            (analysisParams.playoutDoublingAdvantagePla == C_EMPTY || analysisParams.playoutDoublingAdvantagePla == prevPla) ?
-            analysisParams.playoutDoublingAdvantage : -analysisParams.playoutDoublingAdvantage;
-          nnInputParams.symmetry = symmetry;
-
-          NNResultBuf buf;
-          bool skipCache = true;
-          bool includeOwnerMap = false;
-          nnEval->evaluate(prevBoard,prevHist,prevPla,&analysisParams.humanSLProfile,nnInputParams,buf,skipCache,includeOwnerMap);
-
-          NNOutput* nnOutput = buf.result.get();
-          int pos = NNPos::locToPos(prevLoc,board.x_size,nnOutput->nnXLen,nnOutput->nnYLen);
-          policyStr += Global::strprintf("%.2f%% ", 100.0 * (nnOutput->policyProbs[pos]));
-        }
-      }
-    }
-    return Global::trim(policyStr + "\n" + wlStr + "\n" + leadStr);
-  }
-
   string rawNN(int whichSymmetry, double policyOptimism, bool useHumanModel, Player nextPla) {
     NNEvaluator* nnEvalToUse = useHumanModel ? humanEval : nnEval;
     if(nnEvalToUse == NULL)
@@ -1952,29 +1943,7 @@ struct GTPEngine {
         out << "shorttermWinlossError " << Global::strprintf("%.3f",nnOutput->shorttermWinlossError) << endl;
         out << "shorttermScoreError " << Global::strprintf("%.3f",nnOutput->shorttermScoreError) << endl;
 
-        out << "policy" << endl;
-        for(int y = 0; y<board.y_size; y++) {
-          for(int x = 0; x<board.x_size; x++) {
-            int pos = NNPos::xyToPos(x,y,nnOutput->nnXLen);
-            float prob = nnOutput->policyProbs[pos];
-            if(prob < 0)
-              out << "    NAN ";
-            else
-              out << Global::strprintf("%8.6f ", prob);
-          }
-          out << endl;
-        }
-        out << "policyPass ";
-        {
-          int pos = NNPos::locToPos(Board::PASS_LOC,board.x_size,nnOutput->nnXLen,nnOutput->nnYLen);
-          float prob = nnOutput->policyProbs[pos];
-          if(prob < 0)
-            out << "    NAN "; // Probably shouldn't ever happen for pass unles the rules change, but we handle it anyways
-          else
-            out << Global::strprintf("%8.6f ", prob);
-          out << endl;
-        }
-
+        printRawPolicy(out,board,nnOutput);
         out << "whiteOwnership" << endl;
         for(int y = 0; y<board.y_size; y++) {
           for(int x = 0; x<board.x_size; x++) {
@@ -2017,8 +1986,80 @@ struct GTPEngine {
 };
 
 
+#endif
 //User should pre-fill pla with a default value, as it will not get filled in if the parsed command doesn't specify
-static GTPEngine::AnalyzeArgs parseAnalyzeCommand(
+// Print the requested branch and, for raw stats, the policy of its last move
+// in the preceding position and the evaluation after it.
+static string printDebugBranch(
+  ostream& out, GTPEngine& engine, const vector<Loc>& branch, bool printRawStats
+) {
+  Player pla = engine.bot->getRootPla();
+  Board board = engine.bot->getRootBoard();
+  BoardHistory hist = engine.bot->getRootHist();
+  const bool evaluate = printRawStats && engine.nnEval != nullptr;
+  Board prevBoard;
+  BoardHistory prevHist;
+  for(size_t i = 0; i<branch.size(); i++) {
+    if(evaluate && i+1 == branch.size()) {
+      prevBoard = board;
+      prevHist = hist;
+    }
+#ifdef KATAHEX
+    bool suc = hist.makeBoardMoveTolerant(board,branch[i],pla);
+#else
+    bool suc = hist.makeBoardMoveTolerant(board,branch[i],pla,false);
+#endif
+    if(!suc)
+      return evaluate ? "illegal move sequence" : "";
+    pla = getOpp(pla);
+  }
+  Board::printBoard(out, board, Board::NULL_LOC, &hist.moveHistory);
+  if(!evaluate)
+    return "";
+
+#ifdef KATAHEX
+  const int count = SymmetryHelpers::numSymmetries(board.shape);
+  auto eval = [&](const Board& b, const BoardHistory& h, Player p, int symmetry) {
+    return engine.evaluateRawNN(b,h,p,symmetry);
+  };
+#else
+  const int count = SymmetryHelpers::NUM_SYMMETRIES;
+  const SearchParams& params = engine.analysisParams;
+  const double advantage = params.playoutDoublingAdvantage;
+  string leadStr = "White lead: ";
+  auto eval = [&](Board& b, const BoardHistory& h, Player p, int symmetry) {
+    MiscNNInputParams input;
+    input.playoutDoublingAdvantage =
+      (params.playoutDoublingAdvantagePla == C_EMPTY || params.playoutDoublingAdvantagePla == p) ? advantage : -advantage;
+    input.symmetry = symmetry;
+    NNResultBuf buf;
+    const bool skipCache = true;
+    engine.nnEval->evaluate(b,h,p,&params.humanSLProfile,input,buf,skipCache,false);
+    return buf.result;
+  };
+#endif
+
+  string policyStr = "Policy: ";
+  string wlStr = "White winloss: ";
+  for(int symmetry = 0; symmetry<count; symmetry++) {
+    auto output = eval(board,hist,pla,symmetry);
+    wlStr += Global::strprintf("%.2fc ", 100.0 * (output->whiteWinProb - output->whiteLossProb));
+#ifndef KATAHEX
+    leadStr += Global::strprintf("%.2f ", output->whiteLead);
+#endif
+    if(!branch.empty()) {
+      auto prev = eval(prevBoard,prevHist,getOpp(pla),symmetry);
+      int pos = NNPos::locToPos(branch.back(),board.x_size,prev->nnXLen,prev->nnYLen);
+      policyStr += Global::strprintf("%.2f%% ", 100.0 * prev->policyProbs[pos]);
+    }
+  }
+#ifndef KATAHEX
+  wlStr += "\n" + leadStr;
+#endif
+  return Global::trim(policyStr + "\n" + wlStr);
+}
+
+static AnalyzeArgs parseAnalyzeCommand(
   const string& command,
   const vector<string>& pieces,
   Player& pla,
@@ -2028,18 +2069,26 @@ static GTPEngine::AnalyzeArgs parseAnalyzeCommand(
   int numArgsParsed = 0;
 
   bool isLZ = (command == "lz-analyze" || command == "lz-genmove_analyze");
+#ifdef KATAHEX
+  bool isKata = (command == "kata-analyze" || command == "kata-genmove_analyze");
+#else
   bool isKata = (command == "kata-analyze" || command == "kata-genmove_analyze" || command == "kata-search_analyze" || command == "kata-search_analyze_cancellable");
+#endif
   double lzAnalyzeInterval = TimeControls::UNLIMITED_TIME_DEFAULT;
   int minMoves = 0;
   int maxMoves = 10000000;
+#ifndef KATAHEX
   bool showRootInfo = false;
   bool showOwnership = false;
   bool showOwnershipStdev = false;
   bool showMovesOwnership = false;
   bool showMovesOwnershipStdev = false;
+#endif
   bool showPVVisits = false;
   bool showPVEdgeVisits = false;
+#ifndef KATAHEX
   bool showNoResultValue = false;
+#endif
   vector<int> avoidMoveUntilByLocBlack;
   vector<int> avoidMoveUntilByLocWhite;
   bool gotAvoidMovesBlack = false;
@@ -2206,6 +2255,7 @@ static GTPEngine::AnalyzeArgs parseAnalyzeCommand(
             maxMoves >= 0 && maxMoves < 1000000000) {
       continue;
     }
+#ifndef KATAHEX
     else if(isKata && key == "rootInfo" && Global::tryStringToBool(value,showRootInfo)) {
       continue;
     }
@@ -2221,21 +2271,24 @@ static GTPEngine::AnalyzeArgs parseAnalyzeCommand(
     else if(isKata && key == "movesOwnershipStdev" && Global::tryStringToBool(value,showMovesOwnershipStdev)) {
       continue;
     }
+#endif
     else if(isKata && key == "pvVisits" && Global::tryStringToBool(value,showPVVisits)) {
       continue;
     }
     else if(isKata && key == "pvEdgeVisits" && Global::tryStringToBool(value,showPVEdgeVisits)) {
       continue;
     }
+#ifndef KATAHEX
     else if(isKata && key == "noResultValue" && Global::tryStringToBool(value,showNoResultValue)) {
       continue;
     }
+#endif
 
     parseFailed = true;
     break;
   }
 
-  GTPEngine::AnalyzeArgs args = GTPEngine::AnalyzeArgs();
+  AnalyzeArgs args = AnalyzeArgs();
   args.analyzing = true;
   args.lz = isLZ;
   args.kata = isKata;
@@ -2243,14 +2296,18 @@ static GTPEngine::AnalyzeArgs parseAnalyzeCommand(
   args.secondsPerReport = lzAnalyzeInterval * 0.01;
   args.minMoves = minMoves;
   args.maxMoves = maxMoves;
+#ifndef KATAHEX
   args.showRootInfo = showRootInfo;
   args.showOwnership = showOwnership;
   args.showOwnershipStdev = showOwnershipStdev;
   args.showMovesOwnership = showMovesOwnership;
   args.showMovesOwnershipStdev = showMovesOwnershipStdev;
+#endif
   args.showPVVisits = showPVVisits;
   args.showPVEdgeVisits = showPVEdgeVisits;
+#ifndef KATAHEX
   args.showNoResultValue = showNoResultValue;
+#endif
   args.avoidMoveUntilByLocBlack = avoidMoveUntilByLocBlack;
   args.avoidMoveUntilByLocWhite = avoidMoveUntilByLocWhite;
   args.focusMoves = focusMoves;
@@ -2259,6 +2316,7 @@ static GTPEngine::AnalyzeArgs parseAnalyzeCommand(
   return args;
 }
 
+#ifndef KATAHEX
 //Parse args for kata-raw-nn / kata-raw-human-nn: an optional leading player color ("b"/"w"/"black"/"white"),
 //a required symmetry ("all" or an index 0-7), and (if allowOptimism) an optional trailing policy optimism value
 //in [0,1]. This is positional and mirrors the optional-player convention used by the analyze commands (see
@@ -2325,20 +2383,27 @@ static bool parseRawNNArgs(
 }
 
 
+#endif
 int MainCmds::gtp(const vector<string>& args) {
   Board::initHash();
+#ifndef KATAHEX
   ScoreValue::initTables();
+#endif
   Rand seedRand;
 
   ConfigParser cfg;
   string nnModelFile;
+#ifndef KATAHEX
   string humanModelFile;
+#endif
   string overrideVersion;
   KataGoCommandLine cmd("Run KataGo main GTP engine for playing games or casual analysis.");
   try {
     cmd.addConfigFileArg(KataGoCommandLine::defaultGtpConfigFileName(),"gtp_example.cfg");
     cmd.addModelFileArg();
+#ifndef KATAHEX
     cmd.addHumanModelFileArg();
+#endif
     cmd.setShortUsageArgLimit();
     cmd.addOverrideConfigArg();
 
@@ -2346,7 +2411,9 @@ int MainCmds::gtp(const vector<string>& args) {
     cmd.add(overrideVersionArg);
     cmd.parseArgs(args);
     nnModelFile = cmd.getModelFile();
+#ifndef KATAHEX
     humanModelFile = cmd.getHumanModelFile();
+#endif
     overrideVersion = overrideVersionArg.getValue();
 
     cmd.getConfig(cfg);
@@ -2360,8 +2427,10 @@ int MainCmds::gtp(const vector<string>& args) {
 
   const bool logAllGTPCommunication = cfg.getBool("logAllGTPCommunication");
   const bool logSearchInfo = cfg.getBool("logSearchInfo");
+#ifndef KATAHEX
   const bool logSearchInfoForChosenMove = cfg.contains("logSearchInfoForChosenMove") ? cfg.getBool("logSearchInfoForChosenMove") : false;
   const PrintTreeOptions logSearchTreeOptions = Setup::loadLogSearchTreeOptions(cfg);
+#endif
 
   bool startupPrintMessageToStderr = true;
   if(cfg.contains("startupPrintMessageToStderr"))
@@ -2374,6 +2443,17 @@ int MainCmds::gtp(const vector<string>& args) {
     cerr << Version::getKataGoVersionForHelp() << endl;
   }
 
+#ifdef KATAHEX
+  Rules initialRules = Setup::loadSingleRules(cfg);
+  logger.write("Using " + initialRules.toStringMaybeNice() + " rules initially, unless GTP/GUI overrides this");
+  if(startupPrintMessageToStderr && !logger.isLoggingToStderr()) {
+    cerr << "Using " + initialRules.toStringMaybeNice() + " rules initially, unless GTP/GUI overrides this" << endl;
+  }
+  BoardShape boardShape = Setup::loadBoardShape(cfg);
+  logger.write("Using board shape " + BoardShapeIO::toString(boardShape));
+
+  SearchParams initialGenmoveParams = Setup::loadSingleParams(cfg,Setup::SETUP_FOR_GTP);
+#else
   //Defaults to 7.5 komi, gtp will generally override this
   const bool loadKomiFromCfg = false;
   Rules initialRules = Setup::loadSingleRules(cfg,loadKomiFromCfg);
@@ -2417,8 +2497,13 @@ int MainCmds::gtp(const vector<string>& args) {
   SearchParams initialGenmoveParams;
   SearchParams initialAnalysisParams;
   loadParams(cfg,initialGenmoveParams,initialAnalysisParams);
+#endif
   logger.write("Using " + Global::intToString(initialGenmoveParams.numThreads) + " CPU thread(s) for search");
 
+#ifdef KATAHEX
+  const bool ponderingEnabled = cfg.getBool("ponderingEnabled");
+  constexpr double defaultResignThreshold = -1.0;
+#else
   bool ponderingEnabled = cfg.contains("ponderingEnabled") ? cfg.getBool("ponderingEnabled") : false;
 
   const enabled_t cleanupBeforePass = cfg.contains("cleanupBeforePass") ? cfg.getEnabled("cleanupBeforePass") : enabled_t::Auto;
@@ -2426,19 +2511,24 @@ int MainCmds::gtp(const vector<string>& args) {
   if(cleanupBeforePass == enabled_t::True && friendlyPass == enabled_t::True)
     throw StringError("Cannot specify both cleanupBeforePass = true and friendlyPass = true at the same time");
 
+  constexpr double defaultResignThreshold = -0.90;
+#endif
   bool allowResignation = cfg.contains("allowResignation") ? cfg.getBool("allowResignation") : false;
   //Read regardless of allowResignation, since allowResignation can be turned on later via kata-set-param.
-  const double resignThreshold = cfg.contains("resignThreshold") ? cfg.getDouble("resignThreshold",-1.0,0.0) : -0.90; //Threshold on [-1,1], regardless of winLossUtilityFactor
+  const double resignThreshold = cfg.contains("resignThreshold") ? cfg.getDouble("resignThreshold",-1.0,0.0) : defaultResignThreshold; //Threshold on [-1,1], regardless of winLossUtilityFactor
   const int resignConsecTurns = cfg.contains("resignConsecTurns") ? cfg.getInt("resignConsecTurns",1,100) : 3;
+#ifndef KATAHEX
   const double resignMinScoreDifference = cfg.contains("resignMinScoreDifference") ? cfg.getDouble("resignMinScoreDifference",0.0,1000.0) : -1e10;
   const double resignMinMovesPerBoardArea = cfg.contains("resignMinMovesPerBoardArea") ? cfg.getDouble("resignMinMovesPerBoardArea",0.0,1.0) : 0.0;
 
   Setup::initializeSession(cfg);
+#endif
 
   const double searchFactorWhenWinning = cfg.contains("searchFactorWhenWinning") ? cfg.getDouble("searchFactorWhenWinning",0.01,1.0) : 1.0;
   const double searchFactorWhenWinningThreshold = cfg.contains("searchFactorWhenWinningThreshold") ? cfg.getDouble("searchFactorWhenWinningThreshold",0.0,1.0) : 1.0;
   const bool ogsChatToStderr = cfg.contains("ogsChatToStderr") ? cfg.getBool("ogsChatToStderr") : false;
   const int analysisPVLen = cfg.contains("analysisPVLen") ? cfg.getInt("analysisPVLen",1,1000) : 13;
+#ifndef KATAHEX
   const bool assumeMultipleStartingBlackMovesAreHandicap =
     cfg.contains("assumeMultipleStartingBlackMovesAreHandicap") ? cfg.getBool("assumeMultipleStartingBlackMovesAreHandicap") : true;
   const bool preventEncore = cfg.contains("preventCleanupPhase") ? cfg.getBool("preventCleanupPhase") : true;
@@ -2451,6 +2541,7 @@ int MainCmds::gtp(const vector<string>& args) {
   const double initialDelayMoveScale = cfg.contains("delayMoveScale") ? cfg.getDouble("delayMoveScale",0.0,10000.0) : 0.0;
   const double initialDelayMoveMax = cfg.contains("delayMoveMax") ? cfg.getDouble("delayMoveMax",0.0,1000000.0) : 1000000.0;
 
+#endif
   int defaultBoardXSize = -1;
   int defaultBoardYSize = -1;
   Setup::loadDefaultBoardXYSize(cfg,logger,defaultBoardXSize,defaultBoardYSize);
@@ -2461,6 +2552,10 @@ int MainCmds::gtp(const vector<string>& args) {
   if(forDeterministicTesting)
     seedRand.init("forDeterministicTesting");
 
+#ifdef KATAHEX
+  const double analysisWideRootNoise =
+    cfg.contains("analysisWideRootNoise") ? cfg.getDouble("analysisWideRootNoise",0.0,5.0) : Setup::DEFAULT_ANALYSIS_WIDE_ROOT_NOISE;
+#endif
   std::unique_ptr<PatternBonusTable> patternBonusTable = nullptr;
   {
     std::vector<std::unique_ptr<PatternBonusTable>> tables = Setup::loadAvoidSgfPatternBonusTables(cfg,logger);
@@ -2468,6 +2563,7 @@ int MainCmds::gtp(const vector<string>& args) {
     patternBonusTable = std::move(tables[0]);
   }
 
+#ifndef KATAHEX
   bool autoAvoidPatterns = false;
   {
     std::unique_ptr<PatternBonusTable> autoTable = Setup::loadAndPruneAutoPatternBonusTables(cfg,logger);
@@ -2481,8 +2577,24 @@ int MainCmds::gtp(const vector<string>& args) {
   // Toggled to true every time we save, toggled back to false once we do load.
   bool shouldReloadAutoAvoidPatterns = false;
 
+#endif
   Player perspective = Setup::parseReportAnalysisWinrates(cfg,C_EMPTY);
 
+#ifdef KATAHEX
+  GTPEngine* engine = new GTPEngine(
+    nnModelFile,initialGenmoveParams,boardShape,analysisWideRootNoise,perspective,analysisPVLen,std::move(patternBonusTable)
+  );
+  if(!engine->setOrResetBoardSize(cfg,logger,seedRand,defaultBoardXSize,defaultBoardYSize,boardShape))
+    throw StringError("Default board size is incompatible with the board shape or neural net buffer");
+
+  //Without a configured search limit, start with a relatively fast clock.
+  if(cfg.firstFoundOrEmpty({"maxPlayouts","maxVisits","maxTime","maxPlayouts0","maxVisits0","maxTime0"}).empty()) {
+    engine->setTimeControls(TimeControls::canadianOrByoYomiTime(1.0,5.0,5,1));
+    engine->usingFallbackTimeControls = true;
+  }
+  auto setControllerTimeControls = [&](const TimeControls& tc) { engine->setTimeControls(tc); };
+
+#else
   GTPEngine* engine = new GTPEngine(
     nnModelFile,humanModelFile,
     initialGenmoveParams,initialAnalysisParams,
@@ -2544,31 +2656,43 @@ int MainCmds::gtp(const vector<string>& args) {
   };
   updateFallbackTimeControls();
 
+#endif
   //Check for unused config keys
   cfg.warnUnusedKeys(cerr,&logger);
+#ifndef KATAHEX
   Setup::maybeWarnHumanSLParams(initialGenmoveParams,engine->nnEval,engine->humanEval,cerr,&logger);
+#endif
 
   logger.write("Loaded config " + cfg.getFileName());
   logger.write("Loaded model " + nnModelFile);
+#ifndef KATAHEX
   if(humanModelFile != "")
     logger.write("Loaded human SL model " + humanModelFile);
+#endif
   cmd.logOverrides(logger);
   logger.write("Model name: "+ (engine->nnEval == NULL ? string() : engine->nnEval->getInternalModelName()));
+#ifndef KATAHEX
   if(engine->humanEval != NULL)
     logger.write("Human SL model name: "+ (engine->humanEval->getInternalModelName()));
+#endif
   logger.write("GTP ready, beginning main protocol loop");
   //Also check loggingToStderr so that we don't duplicate the message from the log file
   if(startupPrintMessageToStderr && !logger.isLoggingToStderr()) {
     cerr << "Loaded config " << cfg.getFileName() << endl;
     cerr << "Loaded model " << nnModelFile << endl;
+#ifndef KATAHEX
     if(humanModelFile != "")
       cerr << "Loaded human SL model " << humanModelFile << endl;
+#endif
     cerr << "Model name: "+ (engine->nnEval == NULL ? string() : engine->nnEval->getInternalModelName()) << endl;
+#ifndef KATAHEX
     if(engine->humanEval != NULL)
       cerr << "Human SL model name: "+ (engine->humanEval->getInternalModelName()) << endl;
+#endif
     cerr << "GTP ready, beginning main protocol loop" << endl;
   }
 
+#ifndef KATAHEX
   if(humanModelFile != "" && !cfg.contains("humanSLProfile") && engine->humanEval->requiresSGFMetadata()) {
     logger.write("WARNING: Provided -human-model but humanSLProfile was not set in the config or overrides. The human SL model will not be used until it is set in the config or at runtime via kata-set-param.");
     if(!logger.isLoggingToStderr())
@@ -2576,6 +2700,29 @@ int MainCmds::gtp(const vector<string>& args) {
   }
 
   bool currentlyGenmoving = false;
+#endif
+
+  auto genmoveArgs = [&](bool debug) {
+    GenmoveArgs gargs;
+    gargs.searchFactorWhenWinningThreshold = searchFactorWhenWinningThreshold;
+    gargs.searchFactorWhenWinning = searchFactorWhenWinning;
+    gargs.ogsChatToStderr = ogsChatToStderr;
+    gargs.allowResignation = allowResignation;
+    gargs.resignThreshold = resignThreshold;
+    gargs.resignConsecTurns = resignConsecTurns;
+    gargs.logSearchInfo = logSearchInfo;
+    gargs.debug = debug;
+#ifndef KATAHEX
+    gargs.cleanupBeforePass = cleanupBeforePass;
+    gargs.friendlyPass = friendlyPass;
+    gargs.resignMinScoreDifference = resignMinScoreDifference;
+    gargs.resignMinMovesPerBoardArea = resignMinMovesPerBoardArea;
+    gargs.logSearchInfoForChosenMove = logSearchInfoForChosenMove;
+    gargs.logSearchTreeOptions = logSearchTreeOptions;
+#endif
+    return gargs;
+  };
+
   bool currentlyAnalyzing = false;
   string line;
   while(getline(cin,line)) {
@@ -2595,10 +2742,12 @@ int MainCmds::gtp(const vector<string>& args) {
         engine->stopAndWait();
         cout << endl;
       }
+#ifndef KATAHEX
       if(currentlyGenmoving) {
         currentlyGenmoving = false;
         engine->stopAndWait();
       }
+#endif
 
       if(line.length() == 0)
         continue;
@@ -2644,8 +2793,10 @@ int MainCmds::gtp(const vector<string>& args) {
       pieces.erase(pieces.begin());
     }
 
+#ifndef KATAHEX
     if(!contains(commandsNotNeedingBotSync,command))
       engine->syncBotWithRecord();
+#endif
 
     auto printGTPResponse = [hasId,id,&logger,logAllGTPCommunication](const string& response, bool responseIsError) {
       string postProcessed = response;
@@ -2711,6 +2862,10 @@ int MainCmds::gtp(const vector<string>& args) {
     else if(command == "version") {
       if(overrideVersion.size() > 0)
         response = overrideVersion;
+#ifdef KATAHEX
+      else
+        response = Version::getKataGoVersion();
+#else
       else {
         std::vector<string> parts;
         parts.push_back(Version::getKataGoVersion());
@@ -2720,6 +2875,7 @@ int MainCmds::gtp(const vector<string>& args) {
           parts.push_back(engine->humanEval->getAbbrevInternalModelName());
         response = Global::concat(parts,"+");
       }
+#endif
     }
 
     else if(command == "known_command") {
@@ -2744,13 +2900,17 @@ int MainCmds::gtp(const vector<string>& args) {
     }
 
     else if(command == "quit") {
+#ifndef KATAHEX
       maybeSaveAvoidPatterns(true);
+#endif
       shouldQuitAfterResponse = true;
       logger.write("Quit requested by controller");
     }
 
     else if(command == "boardsize" || command == "rectangular_boardsize") {
+#ifndef KATAHEX
       maybeSaveAvoidPatterns(false);
+#endif
       int newXSize = 0;
       int newYSize = 0;
       bool suc = false;
@@ -2785,18 +2945,31 @@ int MainCmds::gtp(const vector<string>& args) {
         responseIsError = true;
         response = Global::strprintf("unacceptable size (Board::MAX_LEN is %d, consider increasing and recompiling)",(int)Board::MAX_LEN);
       }
+#ifdef KATAHEX
+      else if(!Board::isValidSizeForShape(newXSize,newYSize,engine->boardShape)) {
+        responseIsError = true;
+        response = "unacceptable size for boardShape " + BoardShapeIO::toString(engine->boardShape);
+      }
+      else if(!engine->setOrResetBoardSize(cfg,logger,seedRand,newXSize,newYSize,engine->boardShape)) {
+        responseIsError = true;
+        response = "unacceptable size for configured neural net buffer";
+      }
+#else
       else {
         engine->setOrResetBoardSize(cfg,logger,seedRand,newXSize,newYSize,logger.isLoggingToStderr());
       }
+#endif
     }
 
     else if(command == "clear_board") {
+#ifndef KATAHEX
       maybeSaveAvoidPatterns(false);
       if(autoAvoidPatterns && shouldReloadAutoAvoidPatterns) {
         std::unique_ptr<PatternBonusTable> autoTable = Setup::loadAndPruneAutoPatternBonusTables(cfg,logger);
         engine->setPatternBonusTable(std::move(autoTable));
         shouldReloadAutoAvoidPatterns = false;
       }
+#endif
       engine->clearBoard();
     }
 
@@ -2806,6 +2979,12 @@ int MainCmds::gtp(const vector<string>& args) {
         responseIsError = true;
         response = "Expected single float argument for komi but got '" + Global::concat(pieces," ") + "'";
       }
+#ifdef KATAHEX
+      else if(isnan(newKomi) || newKomi < -10 || newKomi > 10) {
+        responseIsError = true;
+        response = "unacceptable komi";
+      }
+#else
       //GTP spec says that we should accept any komi, but we're going to ignore that.
       else if(isnan(newKomi) || newKomi < Rules::MIN_USER_KOMI || newKomi > Rules::MAX_USER_KOMI) {
         responseIsError = true;
@@ -2815,10 +2994,15 @@ int MainCmds::gtp(const vector<string>& args) {
         responseIsError = true;
         response = "komi must be an integer or half-integer";
       }
+#endif
       else {
+#ifdef KATAHEX
+        engine->setNoResultUtilityForWhite(newKomi / 10.0);
+#else
         if(isForcingKomi)
           newKomi = forcedKomi;
         engine->updateKomiIfNew(newKomi);
+#endif
         //In case the controller tells us komi every move, restart pondering afterward.
         //This deliberately checks the bot's own history rather than the game record. After a search for the player
         //not to move, that history is empty, and pondering is not restarted while the controller does unusual things like that.
@@ -2826,20 +3010,78 @@ int MainCmds::gtp(const vector<string>& args) {
       }
     }
 
+#ifndef KATAHEX
     else if(command == "get_komi") {
       response = Global::doubleToString(engine->getCurrentRules().komi);
     }
 
+#endif
     else if(command == "kata-get-rules") {
       if(pieces.size() != 0) {
         responseIsError = true;
         response = "Expected no arguments for kata-get-rules but got '" + Global::concat(pieces," ") + "'";
       }
       else {
+#ifdef KATAHEX
+        response = Rules().toJsonString();
+#else
         response = engine->getCurrentRules().toJsonStringNoKomi();
+#endif
       }
     }
 
+#ifdef KATAHEX
+    else if(command == "kata-set-rules" || command == "kata-set-rule") {
+      string rest = Global::concat(pieces," ");
+      Rules rules;
+      try {
+        if(command == "kata-set-rule") {
+          if(pieces.size() != 2)
+            throw StringError("Expected two arguments for kata-set-rule but got '" + rest + "'");
+          rules = Rules::parseRule(pieces[0],pieces[1]);
+        }
+        else
+          rules = Rules::parseRules(rest);
+      }
+      catch(const StringError& err) {
+        responseIsError = true;
+        response = command == "kata-set-rules" ? "Unknown rules '" + rest + "', " + err.what() : err.what();
+      }
+      if(!responseIsError) {
+        engine->replayMoves();
+        string message = "Changed rules to " + rules.toStringMaybeNice();
+        logger.write(message);
+        if(!logger.isLoggingToStderr())
+          cerr << message << endl;
+      }
+    }
+
+    else if(command == "kata-list-params") {
+      response = "playoutDoublingAdvantage analysisWideRootNoise numSearchThreads maxVisits maxPlayouts maxTime";
+    }
+
+    else if(command == "kata-get-param" || command == "kata-set-param") {
+      bool get = command == "kata-get-param";
+      if(pieces.size() != (get ? 1 : 2)) {
+        responseIsError = true;
+        response = string("Expected ") + (get ? "one argument" : "two arguments") +
+          " for " + command + " but got '" + Global::concat(pieces," ") + "'";
+      }
+      else {
+        try {
+          if(get)
+            response = engine->getParam(pieces[0]);
+          else
+            engine->setParam(pieces[0],pieces[1]);
+        }
+        catch(const StringError& err) {
+          responseIsError = true;
+          response = err.what();
+        }
+      }
+    }
+
+#else
     else if(command == "kata-set-rules") {
       string rest = Global::concat(pieces," ");
       bool parseSuccess = false;
@@ -3183,6 +3425,7 @@ int MainCmds::gtp(const vector<string>& args) {
       }
     }
 
+#endif
     else if(command == "time_settings") {
       double mainTime;
       double byoYomiTime;
@@ -3421,7 +3664,11 @@ int MainCmds::gtp(const vector<string>& args) {
             engine->bTimeControls = tc;
           else
             engine->wTimeControls = tc;
+#ifdef KATAHEX
+          engine->usingFallbackTimeControls = false;
+#else
           controllerSetTimeControls = true;
+#endif
 
           //In case the controller tells us time left every move, restart pondering afterward.
           //As for komi, this deliberately counts the bot's own history rather than the game record.
@@ -3492,7 +3739,9 @@ int MainCmds::gtp(const vector<string>& args) {
           initialStones.emplace_back(loc,pla);
         }
         if(!responseIsError) {
+#ifndef KATAHEX
           maybeSaveAvoidPatterns(false);
+#endif
           bool suc = engine->setPosition(initialStones);
           if(!suc) {
             responseIsError = true;
@@ -3512,46 +3761,47 @@ int MainCmds::gtp(const vector<string>& args) {
     }
 
     else if(
-      command == "genmove" ||
-      command == "genmove_debug" ||
+#ifdef KATAHEX
+      command == "search_debug" ||
+#else
       command == "kata-search" ||
       command == "kata-search_cancellable" ||
-      command == "kata-search_debug") {
+      command == "kata-search_debug" ||
+#endif
+      command == "genmove" ||
+      command == "genmove_debug"
+    ) {
       Player pla;
       if(pieces.size() != 1) {
         responseIsError = true;
+#ifdef KATAHEX
+        response = "Expected one argument for genmove but got '" + Global::concat(pieces," ") + "'";
+#else
         response = "Expected one argument for " + command + " but got '" + Global::concat(pieces," ") + "'";
+#endif
       }
       else if(!PlayerIO::tryParsePlayer(pieces[0],pla)) {
         responseIsError = true;
         response = "Could not parse color: '" + pieces[0] + "'";
       }
       else {
+#ifdef KATAHEX
+        bool debug = command == "genmove_debug" || command == "search_debug";
+        engine->genMove(
+          pla,logger,genmoveArgs(debug),command != "search_debug",response,responseIsError,maybeStartPondering,AnalyzeArgs()
+        );
+#else
         bool debug = command == "genmove_debug" || command == "kata-search_debug";
         bool playChosenMove = command == "genmove" || command == "genmove_debug";
 
-        GTPEngine::GenmoveArgs gargs;
-        gargs.searchFactorWhenWinningThreshold = searchFactorWhenWinningThreshold;
-        gargs.searchFactorWhenWinning = searchFactorWhenWinning;
-        gargs.cleanupBeforePass = cleanupBeforePass;
-        gargs.friendlyPass = friendlyPass;
-        gargs.ogsChatToStderr = ogsChatToStderr;
-        gargs.allowResignation = allowResignation;
-        gargs.resignThreshold = resignThreshold;
-        gargs.resignConsecTurns = resignConsecTurns;
-        gargs.resignMinScoreDifference = resignMinScoreDifference;
-        gargs.resignMinMovesPerBoardArea = resignMinMovesPerBoardArea;
-        gargs.logSearchInfo = logSearchInfo;
-        gargs.logSearchInfoForChosenMove = logSearchInfoForChosenMove;
-        gargs.logSearchTreeOptions = logSearchTreeOptions;
-        gargs.debug = debug;
+        GenmoveArgs gargs = genmoveArgs(debug);
 
         if(command == "kata-search_cancellable") {
           engine->genMoveCancellable(
             pla,
             logger,
             gargs,
-            GTPEngine::AnalyzeArgs(),
+            AnalyzeArgs(),
             printGTPResponse
           );
           suppressResponse = true; // genmove handles it manually by calling printGTPResponse
@@ -3562,53 +3812,43 @@ int MainCmds::gtp(const vector<string>& args) {
             pla,
             logger,
             gargs,
-            GTPEngine::AnalyzeArgs(),
+            AnalyzeArgs(),
             playChosenMove,
             printGTPResponse,
             maybeStartPondering
           );
           suppressResponse = true; // genmove handles it manually by calling printGTPResponse
         }
+#endif
       }
     }
 
     else if(
+#ifndef KATAHEX
+      command == "kata-search_analyze" ||
+      command == "kata-search_analyze_cancellable" ||
+#endif
       command == "genmove_analyze" ||
       command == "lz-genmove_analyze" ||
-      command == "kata-genmove_analyze" ||
-      command == "kata-search_analyze" ||
-      command == "kata-search_analyze_cancellable"
+      command == "kata-genmove_analyze"
     ) {
       Player pla = engine->sideToMove();
       bool parseFailed = false;
-      GTPEngine::AnalyzeArgs analyzeArgs = parseAnalyzeCommand(command, pieces, pla, parseFailed, engine);
+      AnalyzeArgs analyzeArgs = parseAnalyzeCommand(command, pieces, pla, parseFailed, engine);
       if(parseFailed) {
         responseIsError = true;
         response = "Could not parse genmove_analyze arguments or arguments out of range: '" + Global::concat(pieces," ") + "'";
       }
       else {
-        bool debug = false;
-        bool playChosenMove = command == "genmove_analyze" || command == "lz-genmove_analyze" || command == "kata-genmove_analyze";
-
-        GTPEngine::GenmoveArgs gargs;
-        gargs.searchFactorWhenWinningThreshold = searchFactorWhenWinningThreshold;
-        gargs.searchFactorWhenWinning = searchFactorWhenWinning;
-        gargs.cleanupBeforePass = cleanupBeforePass;
-        gargs.friendlyPass = friendlyPass;
-        gargs.ogsChatToStderr = ogsChatToStderr;
-        gargs.allowResignation = allowResignation;
-        gargs.resignThreshold = resignThreshold;
-        gargs.resignConsecTurns = resignConsecTurns;
-        gargs.resignMinScoreDifference = resignMinScoreDifference;
-        gargs.resignMinMovesPerBoardArea = resignMinMovesPerBoardArea;
-        gargs.logSearchInfo = logSearchInfo;
-        gargs.logSearchInfoForChosenMove = logSearchInfoForChosenMove;
-        gargs.logSearchTreeOptions = logSearchTreeOptions;
-        gargs.debug = debug;
-
-        //Make sure the "equals" for GTP is printed out prior to the first analyze line, regardless of thread racing
+        GenmoveArgs gargs = genmoveArgs(false);
+        // Print the header before the first analysis line.
         printGTPResponseHeader();
-
+#ifdef KATAHEX
+        engine->genMove(pla,logger,gargs,true,response,responseIsError,maybeStartPondering,analyzeArgs);
+        suppressResponse = true;
+        printGTPResponseNoHeader(response,responseIsError);
+#else
+        bool playChosenMove = command == "genmove_analyze" || command == "lz-genmove_analyze" || command == "kata-genmove_analyze";
         if(command == "kata-search_analyze_cancellable") {
           engine->genMoveCancellable(
             pla,
@@ -3632,6 +3872,7 @@ int MainCmds::gtp(const vector<string>& args) {
           );
           suppressResponse = true; // genmove handles it manually by calling printGTPResponseNoHeader
         }
+#endif
       }
     }
 
@@ -3644,6 +3885,7 @@ int MainCmds::gtp(const vector<string>& args) {
       response = Global::trim(filterDoubleNewlines(sout.str()));
     }
 
+#ifndef KATAHEX
     else if(command == "fixed_handicap") {
       int n;
       if(pieces.size() != 1) {
@@ -3799,6 +4041,7 @@ int MainCmds::gtp(const vector<string>& args) {
       }
     }
 
+#endif
     else if(command == "loadsgf") {
       if(pieces.size() != 1 && pieces.size() != 2) {
         responseIsError = true;
@@ -3806,23 +4049,16 @@ int MainCmds::gtp(const vector<string>& args) {
       }
       else {
         string filename = pieces[0];
-        bool parseFailed = false;
-        bool moveNumberSpecified = false;
         int moveNumber = 0;
-        if(pieces.size() == 2) {
-          bool suc = Global::tryStringToInt(pieces[1],moveNumber);
-          moveNumber--;
-          if(!suc || moveNumber < 0 || moveNumber > 10000000)
-            parseFailed = true;
-          else {
-            moveNumberSpecified = true;
-          }
-        }
-        if(parseFailed) {
+        if(pieces.size() == 2 && (!Global::tryStringToInt(pieces[1],moveNumber) || moveNumber < 1 || moveNumber > 10000001)) {
           responseIsError = true;
           response = "Invalid value for moveNumber for loadsgf";
         }
         else {
+#ifdef KATAHEX
+          Board sgfBoard;
+          BoardHistory sgfHist;
+#else
           Board sgfInitialBoard;
           Player sgfInitialNextPla;
           BoardHistory sgfInitialHist;
@@ -3830,18 +4066,23 @@ int MainCmds::gtp(const vector<string>& args) {
           GTPEngine::GameRecord sgfRecord;
           //Messages about changes to the game, logged only once the sgf has loaded successfully.
           vector<string> changeMessages;
+#endif
 
           bool sgfParseSuccess = false;
-          std::unique_ptr<CompactSgf> sgf = nullptr;
           try {
-            sgf = CompactSgf::loadFile(filename);
-
-            if(sgf->moves.size() > 0x3FFFFFFF)
+            auto loaded = CompactSgf::loadFile(filename);
+            CompactSgf& sgf = *loaded;
+            if(sgf.moves.size() > 0x3FFFFFFF)
               throw StringError("Sgf has too many moves");
-            if(!moveNumberSpecified || moveNumber > sgf->moves.size())
-              moveNumber = (int)sgf->moves.size();
-
-            sgfRules = sgf->getRulesOrWarn(
+            // GTP numbers moves from one and loads the position just before that move.
+            moveNumber = moveNumber == 0 ? (int)sgf.moves.size() : std::min(moveNumber-1,(int)sgf.moves.size());
+#ifdef KATAHEX
+            sgf.getRulesOrWarn(Rules(),[&logger](const string& msg) { logger.write(msg); cerr << msg << endl; });
+            Player sgfInitialPla = sgf.setupInitialBoard(sgfBoard,engine->boardShape);
+            sgfHist = GTPEngine::initialHistory(sgfBoard,sgfInitialPla);
+            sgf.playMovesTolerant(sgfBoard,sgfHist,moveNumber);
+#else
+            sgfRules = sgf.getRulesOrWarn(
               engine->getCurrentRules(), //Use current rules as default
               [&logger](const string& msg) { logger.write(msg); cerr << msg << endl; }
             );
@@ -3871,8 +4112,8 @@ int MainCmds::gtp(const vector<string>& args) {
             }
 
             //Start in the cleanup phase recorded in the sgf only if this engine may enter cleanup phases at all.
-            const int sgfRecordedEncorePhase = sgf->getBeganInEncorePhase();
-            sgf->setupInitialBoardAndHist(
+            const int sgfRecordedEncorePhase = sgf.getBeganInEncorePhase();
+            sgf.setupInitialBoardAndHist(
               sgfRules, sgfInitialBoard, sgfInitialNextPla, sgfInitialHist,
               Search::resolveHistoryModes(engine->getGenmoveParams(), engine->nnEval),
               !preventEncore
@@ -3892,30 +4133,35 @@ int MainCmds::gtp(const vector<string>& args) {
             //The shared sgf reader takes the first player from the first move. GTP keeps PL when the sgf gives it, so
             //that a game whose first move was out of turn, as printsgf writes it, loads back the same.
             {
-              const Color plPlayer = sgf->rootNode.getPLSpecifiedColor();
+              const Color plPlayer = sgf.rootNode.getPLSpecifiedColor();
               if(plPlayer == P_BLACK || plPlayer == P_WHITE)
                 sgfRecord.initialPla = plPlayer;
             }
             sgfRecord.initialTurnNumber = sgfInitialBoard.numStonesOnBoard(); //Should give more accurate temperaure and time control behavior
             sgfRecord.recordedInitialEncorePhase = sgfRecordedEncorePhase;
-            sgfRecord.moves = sgf->moves;
-            sgfRecord.passForKoLocs = sgf->passForKoLocs;
-
-            sgf = nullptr;
+            sgfRecord.moves = sgf.moves;
+            sgfRecord.passForKoLocs = sgf.passForKoLocs;
+#endif
             sgfParseSuccess = true;
           }
           catch(const StringError& err) {
-            sgf = nullptr;
             responseIsError = true;
             response = "Could not load sgf: " + string(err.what());
           }
           catch(...) {
-            sgf = nullptr;
             responseIsError = true;
             response = "Cannot load file";
           }
 
           if(sgfParseSuccess) {
+#ifdef KATAHEX
+            if(!engine->setOrResetBoardSize(cfg,logger,seedRand,sgfBoard.x_size,sgfBoard.y_size,sgfBoard.shape)) {
+              responseIsError = true;
+              response = "SGF board size is incompatible with the configured neural net buffer";
+            }
+            else
+              engine->setPosition(sgfBoard,std::move(sgfHist));
+#else
             const GTPEngine::GameRecord oldRecord = engine->getGameRecord();
             const int oldXSize = engine->bot->getRootBoard().x_size;
             const int oldYSize = engine->bot->getRootBoard().y_size;
@@ -3949,6 +4195,7 @@ int MainCmds::gtp(const vector<string>& args) {
                 PlayerIO::playerToStringShort(move.pla) + " " + Location::toString(move.loc, sgfInitialBoard.x_size, sgfInitialBoard.y_size) +
                 ") is illegal";
             }
+#endif
           }
         }
       }
@@ -3957,10 +4204,17 @@ int MainCmds::gtp(const vector<string>& args) {
     else if(command == "printsgf") {
       if(pieces.size() != 0 && pieces.size() != 1) {
         responseIsError = true;
+#ifdef KATAHEX
+        response = "Expected zero or one argument for printsgf but got '" + Global::concat(pieces," ") + "'";
+#else
         response = "Expected zero or one argument for print but got '" + Global::concat(pieces," ") + "'";
+#endif
       }
       else {
         auto writeSgfToStream = [&](ostream& out) {
+#ifdef KATAHEX
+          engine->writeSgf(out);
+#else
           double overrideFinalScore = std::numeric_limits<double>::quiet_NaN();
           if(engine->bot->getRootHist().isGameFinished) {
             Player winner = C_EMPTY;
@@ -3969,6 +4223,7 @@ int MainCmds::gtp(const vector<string>& args) {
             overrideFinalScore = finalWhiteMinusBlackScore;
           }
           engine->writeSgfOfRecord(out,overrideFinalScore);
+#endif
         };
 
         if(pieces.size() == 0 || pieces[0] == "-") {
@@ -3994,7 +4249,7 @@ int MainCmds::gtp(const vector<string>& args) {
     else if(command == "analyze" || command == "lz-analyze" || command == "kata-analyze") {
       Player pla = engine->sideToMove();
       bool parseFailed = false;
-      GTPEngine::AnalyzeArgs analyzeArgs = parseAnalyzeCommand(command, pieces, pla, parseFailed, engine);
+      AnalyzeArgs analyzeArgs = parseAnalyzeCommand(command, pieces, pla, parseFailed, engine);
 
       if(parseFailed) {
         responseIsError = true;
@@ -4012,6 +4267,30 @@ int MainCmds::gtp(const vector<string>& args) {
       }
     }
 
+#ifdef KATAHEX
+    else if(command == "kata-raw-nn") {
+      int whichSymmetry = NNInputs::SYMMETRY_ALL;
+      bool parsed = false;
+      if(pieces.size() == 1) {
+        string s = Global::trim(Global::toLower(pieces[0]));
+        if(s == "all")
+          parsed = true;
+        else if(Global::tryStringToInt(s,whichSymmetry) && whichSymmetry >= 0 && whichSymmetry < SymmetryHelpers::numSymmetries(engine->bot->getRootBoard().shape))
+          parsed = true;
+      }
+
+      if(!parsed) {
+        responseIsError = true;
+        response =
+          "Expected one argument 'all' or symmetry index [0-" +
+          Global::intToString(SymmetryHelpers::numSymmetries(engine->bot->getRootBoard().shape)-1) +
+          "] for kata-raw-nn but got '" + Global::concat(pieces," ") + "'";
+      }
+      else {
+        response = engine->rawNN(whichSymmetry);
+      }
+    }
+#else
     else if(command == "kata-raw-nn") {
       int whichSymmetry = NNInputs::SYMMETRY_ALL;
       Player pla = engine->bot->getRootPla();
@@ -4054,6 +4333,7 @@ int MainCmds::gtp(const vector<string>& args) {
       }
     }
 
+#endif
     else if(command == "debug_moves") {
       PrintTreeOptions options;
       options = options.maxDepth(1);
@@ -4081,25 +4361,9 @@ int MainCmds::gtp(const vector<string>& args) {
         Search* search = engine->bot->getSearchStopAndWait();
         ostringstream sout;
 
-        Player pla = engine->bot->getRootPla();
-        Board board = engine->bot->getRootBoard();
-        BoardHistory hist = engine->bot->getRootHist();
-        bool allLegal = true;
-        for(Loc loc: options.branch_) {
-          bool suc = hist.makeBoardMoveTolerant(board, loc, pla, false);
-          if(!suc) {
-            allLegal = false;
-            break;
-          }
-          pla = getOpp(pla);
-        }
-        if(allLegal) {
-          Board::printBoard(sout, board, Board::NULL_LOC, &hist.moveHistory);
-        }
+        string rawStats = printDebugBranch(sout,*engine,options.branch_,printRawStats);
         search->printTree(sout, search->rootNode, options, perspective);
-        if(printRawStats) {
-          sout << engine->rawNNBrief(options.branch_, NNInputs::SYMMETRY_ALL);
-        }
+        sout << rawStats;
         response = filterDoubleNewlines(sout.str());
       }
     }
@@ -4107,6 +4371,7 @@ int MainCmds::gtp(const vector<string>& args) {
       response = Global::doubleToString(engine->genmoveTimeSum);
     }
 
+#ifndef KATAHEX
     else if(command == "kata-benchmark") {
       bool parsed = false;
       int64_t numVisits = 0;
@@ -4185,6 +4450,7 @@ int MainCmds::gtp(const vector<string>& args) {
       }
     }
 
+#endif
     else if(command == "stop") {
       //Stop any ongoing ponder or analysis
       engine->stopAndWait();
@@ -4201,8 +4467,13 @@ int MainCmds::gtp(const vector<string>& args) {
     if(shouldQuitAfterResponse)
       break;
 
-    if(maybeStartPondering && ponderingEnabled)
+    if(maybeStartPondering && ponderingEnabled) {
+#ifdef KATAHEX
+      engine->ponder();
+#else
       engine->ponder(searchFactorWhenWinningThreshold,searchFactorWhenWinning);
+#endif
+    }
 
   } //Close read loop
 
@@ -4212,6 +4483,7 @@ int MainCmds::gtp(const vector<string>& args) {
     engine->stopAndWait();
     cout << endl;
   }
+#ifndef KATAHEX
   if(currentlyGenmoving) {
     currentlyGenmoving = false;
     engine->stopAndWait();
@@ -4219,10 +4491,13 @@ int MainCmds::gtp(const vector<string>& args) {
 
 
   maybeSaveAvoidPatterns(true);
+#endif
   delete engine;
   engine = NULL;
+#ifndef KATAHEX
   NeuralNet::globalCleanup();
   ScoreValue::freeTables();
+#endif
 
   logger.write("All cleaned up, quitting");
   return 0;

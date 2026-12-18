@@ -1,5 +1,8 @@
 #ifdef USE_OPENCL_BACKEND
 
+#include <limits>
+#include <optional>
+
 #include "../neuralnet/nninterface.h"
 #include "../neuralnet/openclincludes.h"
 #include "../neuralnet/nninputs.h"
@@ -11,6 +14,7 @@
 #include "../neuralnet/activations.h"
 
 #include "../neuralnet/openclhelpers.h"
+#include "../../games/neuralnet/native/benty-graph.h"
 
 #include "../core/simpleallocator.h"
 #include "../core/test.h"
@@ -23,6 +27,10 @@
 using namespace OpenCLHelpers;
 
 using half_t = half_float::half;
+
+namespace OpenCLKernels {
+string transformerProjection();
+}
 
 //======================================================================================================
 /*
@@ -395,6 +403,7 @@ struct CompiledPrograms {
 //---------------------------------------------------------------------------------------------------------
 
 struct ComputeContext {
+  bool packY = false;
   const int nnXLen;
   const int nnYLen;
   const enabled_t usingFP16Mode;
@@ -547,7 +556,9 @@ ComputeContext* NeuralNet::createComputeContext(
       full
     );
   };
-  return new ComputeContext(gpuIdxs,logger,nnXLen,nnYLen,useFP16Mode,getParamsForDeviceName);
+  auto context = std::make_unique<ComputeContext>(gpuIdxs,logger,nnXLen,nnYLen,useFP16Mode,getParamsForDeviceName);
+  context->packY = cfg.contains("packY") && cfg.getBool("packY");
+  return context.release();
 }
 
 void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
@@ -620,6 +631,9 @@ struct ComputeHandleInternal {
 
   // Shared transformer attention kernel set (lazily created)
   TransformerAttentionKernelSet* attnKernelSet;
+  CLKernel transformerProjectionKernel;
+  bool triedTransformerProjection = false;
+  cl_ulong maxProjectionAllocation = 0;
 
   std::vector<const char*> profileAddeds;
   std::map<const char*, int*> counters;
@@ -628,7 +642,10 @@ struct ComputeHandleInternal {
   vector<std::function<void()>> profileCallbacks;
   vector<std::function<void()>> profileResultPrinters;
 
-  ComputeHandleInternal(ComputeContext* ctx, int gpuIdx, bool inputsUseNHWC) {
+  const int maxBatchSize;
+
+  ComputeHandleInternal(ComputeContext* ctx, int gpuIdx, bool inputsUseNHWC, int batchCapacity = 1)
+    : maxBatchSize(batchCapacity) {
     computeContext = ctx;
     attnKernelSet = nullptr;
 
@@ -757,6 +774,7 @@ struct ComputeHandleInternal {
   ComputeHandleInternal& operator=(const ComputeHandleInternal&) = delete;
 
   const TransformerAttentionKernelSet* getOrCreateAttnKernels(int qHeadDim, int vHeadDim);
+  cl_kernel getTransformerProjectionKernel();
 
   int getXGemmMPaddingMult() const {
     return tuneParams.getXGemmMPaddingMult(usingFP16Compute,usingFP16TensorCores);
@@ -901,8 +919,8 @@ static void debugPrint2D(const string& name, ComputeHandleInternal* handle, cl_m
 
 // Print spatial NCHW tensor with padded spatial dimension.
 // If maskBuf is provided, reads it from device for stats. Otherwise builds mask from valid region.
-static void debugPrint3D(const string& name, ComputeHandleInternal* handle, cl_mem deviceBuf, int batchSize, int cSize, cl_mem maskBuf = NULL) {
-  int paddedNNXYLen = handle->paddedNNXYLen;
+static void debugPrint3D(const string& name, ComputeHandleInternal* handle, cl_mem deviceBuf, int batchSize, int cSize, cl_mem maskBuf = NULL, int spatialLen = 0) {
+  const int paddedNNXYLen = spatialLen > 0 ? spatialLen : handle->paddedNNXYLen;
   bool useFP16 = handle->usingFP16Storage;
   vector<float> values;
   blockingReadBuffer(handle->commandQueue, deviceBuf, batchSize * cSize * paddedNNXYLen, values, useFP16);
@@ -946,9 +964,13 @@ struct ScratchBuffers {
   ScratchBuffers& operator=(const ScratchBuffers&) = delete;
 
   ScratchBuffers(ComputeHandleInternal* handle_, int maxBatchSize)
-    : batchXYFloatBytes((size_t)maxBatchSize * handle_->paddedNNXYLen * sizeof(float)),
+    : ScratchBuffers(handle_, maxBatchSize, handle_->paddedNNXYLen)
+  {}
+
+  ScratchBuffers(ComputeHandleInternal* handle_, int maxBatchSize, int spatialLen)
+    : batchXYFloatBytes((size_t)maxBatchSize * spatialLen * sizeof(float)),
       batchFloatBytes((size_t)maxBatchSize * sizeof(float)),
-      batchXYBytes((size_t)maxBatchSize * handle_->paddedNNXYLen * (handle_->usingFP16Storage ? sizeof(half_t) : sizeof(float))),
+      batchXYBytes((size_t)maxBatchSize * spatialLen * (handle_->usingFP16Storage ? sizeof(half_t) : sizeof(float))),
       batchBytes((size_t)maxBatchSize * (handle_->usingFP16Storage ? sizeof(half_t) : sizeof(float))),
       handle(handle_)
   {
@@ -1924,6 +1946,33 @@ struct BlockStack {
   const int nnXLen;
   const int nnYLen;
   vector<pair<int,unique_ptr_void>> blocks;
+  int fullLen = 0, packedLen = 0;
+  mutable std::unique_ptr<ScratchBuffers> packedBuffers;
+  mutable int packedBatchCapacity = 0;
+  using CLMem = WrappedWithDeleter<cl_mem,int,clReleaseMemObject>;
+  CLKernel remapKernel;
+  CLMem gatherMap;
+  CLMem scatterMap;
+
+  ScratchBuffers* getPackedScratch(ComputeHandleInternal* handle, int batchSize) const {
+    if(batchSize > packedBatchCapacity) {
+      packedBuffers = std::make_unique<ScratchBuffers>(handle,batchSize,packedLen);
+      packedBatchCapacity = batchSize;
+    }
+    return packedBuffers.get();
+  }
+
+  void remap(ComputeHandleInternal* handle, cl_mem input, cl_mem output, cl_mem mapping,
+             int fromLen, int toLen, int planes) const {
+    CHECK_ERR(clSetKernelArg(remapKernel,0,sizeof(cl_mem),&input));
+    CHECK_ERR(clSetKernelArg(remapKernel,1,sizeof(cl_mem),&output));
+    CHECK_ERR(clSetKernelArg(remapKernel,2,sizeof(cl_mem),&mapping));
+    CHECK_ERR(clSetKernelArg(remapKernel,3,sizeof(int),&fromLen));
+    CHECK_ERR(clSetKernelArg(remapKernel,4,sizeof(int),&toLen));
+    size_t n = (size_t)toLen * planes;
+    cl_int err = clEnqueueNDRangeKernel(handle->commandQueue,remapKernel,1,nullptr,&n,nullptr,0,nullptr,nullptr);
+    CHECK_ERR(err);
+  }
 
   BlockStack() = delete;
   BlockStack(const BlockStack&) = delete;
@@ -1936,13 +1985,26 @@ struct BlockStack {
     int trunkChannels,
     int nnX,
     int nnY,
-    bool useFP16
+    bool useFP16,
+    const vector<int>& inheritedPoints = {},
+    bool packOuterY = false
   );
-  ~BlockStack();
 
   ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const;
 
   void apply(
+    ComputeHandleInternal* handle,
+    ScratchBuffers* scratch,
+    int batchSize,
+    cl_mem trunk,
+    cl_mem trunkScratch,
+    cl_mem mask,
+    cl_mem maskSum,
+    cl_mem convWorkspace,
+    cl_mem convWorkspace2
+  ) const;
+
+  void applyBlocks(
     ComputeHandleInternal* handle,
     ScratchBuffers* scratch,
     int batchSize,
@@ -1970,11 +2032,12 @@ struct NestedBottleneckResidualBlock {
     const NestedBottleneckResidualBlockDesc* desc,
     int nnX,
     int nnY,
-    bool useFP16
+    bool useFP16,
+    const vector<int>& packedPoints
   ) :
     name(desc->name),
     normActConv1(handle,&desc->preBN,&desc->preActivation,&desc->preConv,nnX,nnY,useFP16),
-    blocks(handle,desc->blocks,desc->numBlocks,desc->preConv.outChannels,nnX,nnY,useFP16),
+    blocks(handle,desc->blocks,desc->numBlocks,desc->preConv.outChannels,nnX,nnY,useFP16,packedPoints),
     normActConv2(handle,&desc->postBN,&desc->postActivation,&desc->postConv,nnX,nnY,useFP16),
     paddedNNXYLen(handle->paddedNNXYLen)
   {
@@ -2279,6 +2342,45 @@ struct RMSNormLayer {
 
 //--------------------------------------------------------------
 
+cl_kernel ComputeHandleInternal::getTransformerProjectionKernel() {
+#ifdef DEBUG_INTERMEDIATE_VALUES
+  // Keep the intermediate buffers used by the diagnostic dumps.
+  return nullptr;
+#else
+  if(triedTransformerProjection)
+    return transformerProjectionKernel.assigned ? transformerProjectionKernel.val : nullptr;
+  triedTransformerProjection = true;
+  if(usingFP16Storage || usingFP16Compute || usingFP16TensorCoresFor1x1)
+    return nullptr;
+
+  const auto& params = tuneParams.xGemmDirect;
+  cl_program program = nullptr;
+  string error;
+  if(!tryCompileProgram("transformerProjection", clContext, {deviceId},
+      OpenCLKernels::transformerProjection(), params.compileOptions(), program, error))
+    return nullptr;
+  CLProgram ownedProgram(program);
+  cl_int err;
+  cl_kernel kernel = clCreateKernel(program, "transformerProjection", &err);
+  if(err != CL_SUCCESS)
+    return nullptr;
+  size_t groupSize;
+  err = clGetKernelWorkGroupInfo(kernel, deviceId, CL_KERNEL_WORK_GROUP_SIZE, sizeof(groupSize), &groupSize, nullptr);
+  if(err != CL_SUCCESS || groupSize < static_cast<size_t>(params.MDIMCD * params.NDIMCD)) {
+    clReleaseKernel(kernel);
+    return nullptr;
+  }
+  cl_ulong maxAllocation = 0;
+  if(clGetDeviceInfo(deviceId, CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(maxAllocation), &maxAllocation, nullptr) == CL_SUCCESS)
+    maxProjectionAllocation = maxAllocation;
+  transformerProjectionKernel = kernel;
+  return kernel;
+#endif
+}
+
+// Matches the values in the OpenCL projection kernel.
+enum class ProjectionEpilogue { Residual = 0, RoPE = 1, SwiGLU = 2 };
+
 struct TransformerMatMulLayer {
   const string name;
   const int inChannels;
@@ -2310,6 +2412,77 @@ struct TransformerMatMulLayer {
         usingHGemmWmmaNCHW = true;
       }
     }
+  }
+
+  static MatMulLayerDesc join(std::initializer_list<const MatMulLayerDesc*> parts, bool interleave = false) {
+    MatMulLayerDesc result;
+    result.name = (*parts.begin())->name;
+    result.inChannels = (*parts.begin())->inChannels;
+    result.outChannels = 0;
+    for(const auto* part : parts)
+      result.outChannels += part->outChannels;
+    result.weights.reserve(static_cast<size_t>(result.inChannels) * result.outChannels);
+    for(int input = 0; input < result.inChannels; input++) {
+      if(interleave) {
+        const int columns = (*parts.begin())->outChannels;
+        for(int column = 0; column < columns; column++)
+          for(const auto* part : parts)
+            result.weights.push_back(part->weights[input * columns + column]);
+      } else {
+        for(const auto* part : parts) {
+          const auto first = part->weights.begin() + input * part->outChannels;
+          result.weights.insert(result.weights.end(), first, first + part->outChannels);
+        }
+      }
+    }
+    return result;
+  }
+
+  void project(
+    ComputeHandleInternal* handle, int batch, cl_mem input, cl_mem output, ProjectionEpilogue epilogue,
+    cl_mem cosine = nullptr, cl_mem sine = nullptr, int heads = 0, int kvHeads = 0,
+    int headDim = 0, bool learnable = false
+  ) const {
+    cl_kernel kernel = handle->getTransformerProjectionKernel();
+    const int rotation = learnable;
+    const int mode = static_cast<int>(epilogue);
+    const int dimensions[] = {paddedNNXYLen, outChannels, inChannels};
+    for(int i = 0; i < 3; i++)
+      CHECK_ERR(clSetKernelArg(kernel, i, sizeof(int), &dimensions[i]));
+    const cl_mem buffers[] = {input, filter, output, cosine, sine};
+    for(int i = 0; i < 5; i++)
+      CHECK_ERR(clSetKernelArg(kernel, 3 + i, sizeof(cl_mem), &buffers[i]));
+    const int position[] = {heads, kvHeads, headDim, rotation, mode};
+    for(int i = 0; i < 5; i++)
+      CHECK_ERR(clSetKernelArg(kernel, 8 + i, sizeof(int), &position[i]));
+    const auto& p = handle->tuneParams.xGemmDirect;
+    const size_t local[] = {static_cast<size_t>(p.MDIMCD), static_cast<size_t>(p.NDIMCD), 1};
+    const size_t grid[] = {
+      roundUpToMultiple(paddedNNXYLen, p.WGD) * local[0] / p.WGD,
+      roundUpToMultiple(outChannels, p.WGD) * local[1] / p.WGD,
+      static_cast<size_t>(batch)
+    };
+    MAYBE_EVENT;
+    cl_int err = clEnqueueNDRangeKernel(handle->commandQueue, kernel, 3, nullptr, grid, local, 0, nullptr, MAYBE_EVENTREF);
+    CHECK_ERR(err);
+    MAYBE_PROFILE("TransformerProjection");
+    MAYBE_FREE_EVENT;
+  }
+
+  static bool fitsProjection(ComputeHandleInternal* handle, int spatial, int64_t channels, int inputs) {
+    const int64_t positions = static_cast<int64_t>(handle->maxBatchSize) * spatial;
+    const int64_t maxElements = std::numeric_limits<int>::max();
+    return positions <= maxElements / channels && positions <= maxElements / inputs &&
+      channels <= maxElements / inputs;
+  }
+
+  static bool fitsJoinedWeights(ComputeHandleInternal* handle, int inputs, int64_t channels) {
+    return static_cast<cl_ulong>(inputs) * channels <= handle->maxProjectionAllocation / sizeof(float);
+  }
+
+  static bool pairsFitTile(ComputeHandleInternal* handle) {
+    const auto& tile = handle->tuneParams.xGemmDirect;
+    return (tile.WGD / tile.NDIMCD) % 2 == 0;
   }
 
   ~TransformerMatMulLayer() {
@@ -2358,13 +2531,6 @@ struct TransformerMatMulLayer {
       MAYBE_PROFILE("TransformerMatMulHGemm");
       MAYBE_FREE_EVENT;
     }
-  }
-
-  ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
-    // No separate pad buffer needed - input is pre-padded to paddedNNXYLen
-    (void)handle;
-    (void)maxBatchSize;
-    return ConvWorkspaceEltsNeeded();
   }
 
   TransformerMatMulLayer() = delete;
@@ -2478,14 +2644,13 @@ struct TransformerAttentionBlock {
   const int inChannels;  // = numHeads * qHeadDim (or whatever c_main is)
 
   const TransformerRMSNormLayer preLN;
-  const TransformerMatMulLayer qProj;
-  const TransformerMatMulLayer kProj;
-  const TransformerMatMulLayer vProj;
+  std::unique_ptr<TransformerMatMulLayer> qProj, kProj, vProj, qkvProj;
   const TransformerMatMulLayer outProj;
 
   // RoPE data
   cl_mem ropeCosTable;
   cl_mem ropeSinTable;
+  cl_mem graphBias = nullptr;
   int ropeNumPairs;
 
   // Shared attention kernel (not owned by this block)
@@ -2495,7 +2660,8 @@ struct TransformerAttentionBlock {
     ComputeHandleInternal* handle,
     const TransformerAttentionDesc* desc,
     int nnX,
-    int nnY
+    int nnY,
+    const vector<int>& packedPoints
   ) :
     name(desc->name),
     numHeads(desc->numHeads),
@@ -2509,9 +2675,6 @@ struct TransformerAttentionBlock {
     paddedNNXYLen(handle->paddedNNXYLen),
     inChannels(desc->qProj.inChannels),
     preLN(handle, &desc->preLN),
-    qProj(handle, &desc->qProj),
-    kProj(handle, &desc->kProj),
-    vProj(handle, &desc->vProj),
     outProj(handle, &desc->outProj),
     ropeCosTable(NULL),
     ropeSinTable(NULL),
@@ -2519,20 +2682,71 @@ struct TransformerAttentionBlock {
     attnKernels(handle->getOrCreateAttnKernels(desc->qHeadDim, desc->vHeadDim))
   {
 
+    const int64_t channels = static_cast<int64_t>(desc->qProj.outChannels) +
+      desc->kProj.outChannels + desc->vProj.outChannels;
+    const bool canJoin = handle->getTransformerProjectionKernel() &&
+      TransformerMatMulLayer::fitsProjection(handle, paddedNNXYLen, channels, inChannels) &&
+      static_cast<cl_ulong>(handle->maxBatchSize) * paddedNNXYLen * channels <=
+        handle->maxProjectionAllocation / sizeof(float) &&
+      TransformerMatMulLayer::fitsJoinedWeights(handle, inChannels, channels) &&
+      desc->kProj.inChannels == inChannels && desc->vProj.inChannels == inChannels &&
+      (!useRope || (qHeadDim % 2 == 0 && vHeadDim % 2 == 0 && TransformerMatMulLayer::pairsFitTile(handle)));
+    if(canJoin) {
+      const auto joined = TransformerMatMulLayer::join({&desc->qProj, &desc->kProj, &desc->vProj});
+      qkvProj = std::make_unique<TransformerMatMulLayer>(handle, &joined);
+    } else {
+      qProj = std::make_unique<TransformerMatMulLayer>(handle, &desc->qProj);
+      kProj = std::make_unique<TransformerMatMulLayer>(handle, &desc->kProj);
+      vProj = std::make_unique<TransformerMatMulLayer>(handle, &desc->vProj);
+    }
+
     if(useRope) {
       ropeNumPairs = qHeadDim / 2;
 
       vector<float> cosTableData;
       vector<float> sinTableData;
-      desc->computeRopeCosSin(nnXLen, nnYLen, paddedNNXYLen, cosTableData, sinTableData);
+      if(packedPoints.empty()) {
+        desc->computeRopeCosSin(nnXLen, nnYLen, paddedNNXYLen, cosTableData, sinTableData);
+      }
+      else {
+        // RoPE uses original board coordinates, independent of tensor-core padding.
+        vector<float> fullCos, fullSin;
+        const int fullLen = nnXLen * nnYLen;
+        desc->computeRopeCosSin(nnXLen, nnYLen, fullLen, fullCos, fullSin);
+        const size_t groups = fullCos.size() / fullLen;
+        cosTableData.resize(groups * paddedNNXYLen);
+        sinTableData.resize(groups * paddedNNXYLen);
+        for(size_t g = 0; g < groups; g++) {
+          for(size_t i = 0; i < packedPoints.size(); i++) {
+            const int xy = packedPoints[i];
+            if(xy >= 0) {
+              cosTableData[g * paddedNNXYLen + i] = fullCos[g * fullLen + xy];
+              sinTableData[g * paddedNNXYLen + i] = fullSin[g * fullLen + xy];
+            }
+          }
+        }
+      }
 
       bool useFP16 = false;
       ropeCosTable = createReadOnlyBuffer(handle, cosTableData, useFP16);
       ropeSinTable = createReadOnlyBuffer(handle, sinTableData, useFP16);
     }
+    if(desc->graphAttention) {
+      const auto& geometry = BentYGraph::geometry(nnXLen);
+      auto compactBias = desc->computeGraphBias(nnXLen);
+      int tokens = static_cast<int>(geometry.points.size());
+      vector<float> paddedBias(numHeads*paddedNNXYLen*paddedNNXYLen,0.0f);
+      for(int head = 0; head < numHeads; head++) {
+        for(int query = 0; query < tokens; query++)
+          std::copy_n(compactBias.data()+(head*tokens+query)*tokens,tokens,
+                      paddedBias.data()+(head*paddedNNXYLen+query)*paddedNNXYLen);
+      }
+      graphBias = createReadOnlyBuffer(handle,paddedBias,false);
+    }
   }
 
   ~TransformerAttentionBlock() {
+    if(graphBias) clReleaseMemObject(graphBias);
     if(ropeCosTable != NULL)
       clReleaseMemObject(ropeCosTable);
     if(ropeSinTable != NULL)
@@ -2560,76 +2774,92 @@ struct TransformerAttentionBlock {
     preLN.apply(handle, batchSize, trunk, trunkScratch, mask);
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D("OPENCL Attn RMSNorm out", handle, trunkScratch, batchSize, inChannels, mask);
+    debugPrint3D("OPENCL Attn RMSNorm out", handle, trunkScratch, batchSize, inChannels, mask, paddedNNXYLen);
 #endif
 
-    // Step 2: Q/K/V projections using tuned xgemm (same as 1x1 conv)
-    SizedBuf<cl_mem> qBuf(scratch->allocator, scratch->getBufSizeXY(qTotalDim));
-    SizedBuf<cl_mem> kBuf(scratch->allocator, scratch->getBufSizeXY(kTotalDim));
-    SizedBuf<cl_mem> vBuf(scratch->allocator, scratch->getBufSizeXY(vTotalDim));
+    std::optional<SizedBuf<cl_mem>> qBuf, kBuf, vBuf, joined;
+    cl_mem query, key, value;
+    if(qkvProj) {
+      joined.emplace(scratch->allocator, scratch->getBufSizeXY(qTotalDim + kTotalDim + vTotalDim));
+      query = key = value = joined->buf;
+      if(useRope)
+        qkvProj->project(handle, batchSize, trunkScratch, query, ProjectionEpilogue::RoPE,
+                         ropeCosTable, ropeSinTable, numHeads, numKVHeads, qHeadDim, learnableRope);
+      else
+        qkvProj->apply(handle, batchSize, trunkScratch, query, mask, convWorkspace);
+    } else {
+      // Step 2: Q/K/V projections using tuned xgemm (same as 1x1 conv)
+      qBuf.emplace(scratch->allocator, scratch->getBufSizeXY(qTotalDim));
+      kBuf.emplace(scratch->allocator, scratch->getBufSizeXY(kTotalDim));
+      vBuf.emplace(scratch->allocator, scratch->getBufSizeXY(vTotalDim));
 
-    qProj.apply(handle, batchSize, trunkScratch, qBuf.buf, mask, convWorkspace);
-    kProj.apply(handle, batchSize, trunkScratch, kBuf.buf, mask, convWorkspace);
-    vProj.apply(handle, batchSize, trunkScratch, vBuf.buf, mask, convWorkspace);
+      qProj->apply(handle, batchSize, trunkScratch, qBuf->buf, mask, convWorkspace);
+      kProj->apply(handle, batchSize, trunkScratch, kBuf->buf, mask, convWorkspace);
+      vProj->apply(handle, batchSize, trunkScratch, vBuf->buf, mask, convWorkspace);
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D("OPENCL Attn Q", handle, qBuf.buf, batchSize, qTotalDim, mask);
+      debugPrint3D("OPENCL Attn Q", handle, qBuf->buf, batchSize, qTotalDim, mask, paddedNNXYLen);
 #endif
 
-    // Step 3: Apply RoPE to Q and K
-    if(useRope) {
-      cl_kernel ropeKernel = handle->transformerApplyRoPEKernel;
-      int learnableInt = learnableRope ? 1 : 0;
+      // Step 3: Apply RoPE to Q and K
+      if(useRope) {
+        cl_kernel ropeKernel = handle->transformerApplyRoPEKernel;
+        int learnableInt = learnableRope ? 1 : 0;
 
-      // Apply to Q - Q is (N, numHeads*qHeadDim, HW), reshape as (N*numHeads, qHeadDim, HW)
-      clSetKernelArg(ropeKernel, 0, sizeof(cl_mem), (const void *)&qBuf.buf);
-      clSetKernelArg(ropeKernel, 1, sizeof(cl_mem), (const void *)&ropeCosTable);
-      clSetKernelArg(ropeKernel, 2, sizeof(cl_mem), (const void *)&ropeSinTable);
-      clSetKernelArg(ropeKernel, 3, sizeof(int), (const void *)&batchSize);
-      clSetKernelArg(ropeKernel, 4, sizeof(int), (const void *)&numHeads);
-      clSetKernelArg(ropeKernel, 5, sizeof(int), (const void *)&numKVHeads);
-      clSetKernelArg(ropeKernel, 6, sizeof(int), (const void *)&qHeadDim);
-      clSetKernelArg(ropeKernel, 7, sizeof(int), (const void *)&seqLen);
-      clSetKernelArg(ropeKernel, 8, sizeof(int), (const void *)&ropeNumPairs);
-      clSetKernelArg(ropeKernel, 9, sizeof(int), (const void *)&learnableInt);
+        // Apply to Q - Q is (N, numHeads*qHeadDim, HW), reshape as (N*numHeads, qHeadDim, HW)
+        clSetKernelArg(ropeKernel, 0, sizeof(cl_mem), (const void *)&qBuf->buf);
+        clSetKernelArg(ropeKernel, 1, sizeof(cl_mem), (const void *)&ropeCosTable);
+        clSetKernelArg(ropeKernel, 2, sizeof(cl_mem), (const void *)&ropeSinTable);
+        clSetKernelArg(ropeKernel, 3, sizeof(int), (const void *)&batchSize);
+        clSetKernelArg(ropeKernel, 4, sizeof(int), (const void *)&numHeads);
+        clSetKernelArg(ropeKernel, 5, sizeof(int), (const void *)&numKVHeads);
+        clSetKernelArg(ropeKernel, 6, sizeof(int), (const void *)&qHeadDim);
+        clSetKernelArg(ropeKernel, 7, sizeof(int), (const void *)&seqLen);
+        clSetKernelArg(ropeKernel, 8, sizeof(int), (const void *)&ropeNumPairs);
+        clSetKernelArg(ropeKernel, 9, sizeof(int), (const void *)&learnableInt);
 
-      size_t* localSizes = NULL;
-      {
-        cl_int err;
-        size_t globalSizes[3] = {
-          powerOf2ify((size_t)seqLen),
-          powerOf2ify((size_t)ropeNumPairs),
-          powerOf2ify((size_t)(batchSize * numHeads))
-        };
-        MAYBE_EVENT;
-        err = clEnqueueNDRangeKernel(
-          handle->commandQueue, ropeKernel, 3, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        MAYBE_PROFILE("RoPE_Q");
-        MAYBE_FREE_EVENT;
+        size_t* localSizes = NULL;
+        {
+          cl_int err;
+          size_t globalSizes[3] = {
+            powerOf2ify((size_t)seqLen),
+            powerOf2ify((size_t)ropeNumPairs),
+            powerOf2ify((size_t)(batchSize * numHeads))
+          };
+          MAYBE_EVENT;
+          err = clEnqueueNDRangeKernel(
+            handle->commandQueue, ropeKernel, 3, NULL, globalSizes, localSizes, 0, NULL, MAYBE_EVENTREF
+          );
+          CHECK_ERR(err);
+          MAYBE_PROFILE("RoPE_Q");
+          MAYBE_FREE_EVENT;
+        }
+
+        // Apply to K
+        clSetKernelArg(ropeKernel, 0, sizeof(cl_mem), (const void *)&kBuf->buf);
+        clSetKernelArg(ropeKernel, 4, sizeof(int), (const void *)&numKVHeads);
+        clSetKernelArg(ropeKernel, 5, sizeof(int), (const void *)&numKVHeads);
+
+        {
+          cl_int err;
+          size_t globalSizesK[3] = {
+            powerOf2ify((size_t)seqLen),
+            powerOf2ify((size_t)ropeNumPairs),
+            powerOf2ify((size_t)(batchSize * numKVHeads))
+          };
+          MAYBE_EVENT;
+          err = clEnqueueNDRangeKernel(
+            handle->commandQueue, ropeKernel, 3, NULL, globalSizesK, localSizes, 0, NULL, MAYBE_EVENTREF
+          );
+          CHECK_ERR(err);
+          MAYBE_PROFILE("RoPE_K");
+          MAYBE_FREE_EVENT;
+        }
       }
 
-      // Apply to K
-      clSetKernelArg(ropeKernel, 0, sizeof(cl_mem), (const void *)&kBuf.buf);
-      clSetKernelArg(ropeKernel, 4, sizeof(int), (const void *)&numKVHeads);
-      clSetKernelArg(ropeKernel, 5, sizeof(int), (const void *)&numKVHeads);
-
-      {
-        cl_int err;
-        size_t globalSizesK[3] = {
-          powerOf2ify((size_t)seqLen),
-          powerOf2ify((size_t)ropeNumPairs),
-          powerOf2ify((size_t)(batchSize * numKVHeads))
-        };
-        MAYBE_EVENT;
-        err = clEnqueueNDRangeKernel(
-          handle->commandQueue, ropeKernel, 3, NULL, globalSizesK, localSizes, 0, NULL, MAYBE_EVENTREF
-        );
-        CHECK_ERR(err);
-        MAYBE_PROFILE("RoPE_K");
-        MAYBE_FREE_EVENT;
-      }
+      query = qBuf->buf;
+      key = kBuf->buf;
+      value = vBuf->buf;
     }
 
     // Step 4: Scaled dot product attention
@@ -2640,15 +2870,20 @@ struct TransformerAttentionBlock {
       cl_kernel kernel = attnKernels->kernel;
       float scale = 1.0f / sqrtf((float)qHeadDim);
 
-      clSetKernelArg(kernel, 0, sizeof(cl_mem), (const void *)&qBuf.buf);
-      clSetKernelArg(kernel, 1, sizeof(cl_mem), (const void *)&kBuf.buf);
-      clSetKernelArg(kernel, 2, sizeof(cl_mem), (const void *)&vBuf.buf);
+      clSetKernelArg(kernel, 0, sizeof(cl_mem), &query);
+      clSetKernelArg(kernel, 1, sizeof(cl_mem), &key);
+      clSetKernelArg(kernel, 2, sizeof(cl_mem), &value);
       clSetKernelArg(kernel, 3, sizeof(cl_mem), (const void *)&attnOut.buf);
       clSetKernelArg(kernel, 4, sizeof(cl_mem), (const void *)&mask);
       clSetKernelArg(kernel, 5, sizeof(int), (const void *)&seqLen);
       clSetKernelArg(kernel, 6, sizeof(int), (const void *)&numHeads);
       clSetKernelArg(kernel, 7, sizeof(int), (const void *)&numKVHeads);
       clSetKernelArg(kernel, 8, sizeof(float), (const void *)&scale);
+      int hasGraphBias = graphBias != nullptr;
+      clSetKernelArg(kernel, 9, sizeof(cl_mem), &graphBias);
+      clSetKernelArg(kernel, 10, sizeof(int), &hasGraphBias);
+      const int joinedQKV = qkvProj != nullptr;
+      clSetKernelArg(kernel, 11, sizeof(int), &joinedQKV);
 
       cl_int err;
       if(attnKernels->useTiled) {
@@ -2686,27 +2921,27 @@ struct TransformerAttentionBlock {
     }
 
     // Step 5: Output projection: attnOut (N, numHeads*vHeadDim, H, W) -> trunkScratch (N, C, H, W)
+    if(handle->getTransformerProjectionKernel() &&
+      TransformerMatMulLayer::fitsProjection(handle, paddedNNXYLen, inChannels, outProj.inChannels)) {
+      outProj.project(handle, batchSize, attnOut.buf, trunk, ProjectionEpilogue::Residual);
+      return;
+    }
     outProj.apply(handle, batchSize, attnOut.buf, trunkScratch, mask, convWorkspace);
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D("OPENCL Attn outProj", handle, trunkScratch, batchSize, inChannels, mask);
+    debugPrint3D("OPENCL Attn outProj", handle, trunkScratch, batchSize, inChannels, mask, paddedNNXYLen);
 #endif
 
     // Step 6: Add residual: trunk += trunkScratch
     addPointWise(handle, trunk, trunkScratch, checkedTotalElts(batchSize, inChannels, paddedNNXYLen, "OpenCL addPointWise"));
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D("OPENCL Attn residual", handle, trunk, batchSize, inChannels, mask);
+    debugPrint3D("OPENCL Attn residual", handle, trunk, batchSize, inChannels, mask, paddedNNXYLen);
 #endif
   }
 
-  ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
-    ConvWorkspaceEltsNeeded maxElts;
-    maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts, qProj.requiredConvWorkspaceElts(handle, maxBatchSize));
-    maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts, kProj.requiredConvWorkspaceElts(handle, maxBatchSize));
-    maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts, vProj.requiredConvWorkspaceElts(handle, maxBatchSize));
-    maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts, outProj.requiredConvWorkspaceElts(handle, maxBatchSize));
-    return maxElts;
+  ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal*, size_t) const {
+    return ConvWorkspaceEltsNeeded();
   }
 
   TransformerAttentionBlock() = delete;
@@ -2725,8 +2960,7 @@ struct TransformerFFNBlock {
   const int paddedNNXYLen;
 
   const TransformerRMSNormLayer preLN;
-  const TransformerMatMulLayer linear1;
-  std::unique_ptr<TransformerMatMulLayer> linearGate; // only if useSwiGLU
+  std::unique_ptr<TransformerMatMulLayer> linear1, linearGate, joinedUp;
   const TransformerMatMulLayer linear2;
 
   TransformerFFNBlock(
@@ -2739,13 +2973,20 @@ struct TransformerFFNBlock {
     useSwiGLU(desc->useSwiGLU),
     paddedNNXYLen(handle->paddedNNXYLen),
     preLN(handle, &desc->preLN),
-    linear1(handle, &desc->linear1),
     linear2(handle, &desc->linear2)
   {
     if(!useSwiGLU) {
       throw StringError("Non-SwiGLU transformer FFN is not yet supported in OpenCL backend");
     }
-    linearGate = std::make_unique<TransformerMatMulLayer>(handle, &desc->linearGate);
+    if(handle->getTransformerProjectionKernel() && TransformerMatMulLayer::pairsFitTile(handle) &&
+      TransformerMatMulLayer::fitsProjection(handle, paddedNNXYLen, 2LL * ffnChannels, numChannels) &&
+      TransformerMatMulLayer::fitsJoinedWeights(handle, numChannels, 2LL * ffnChannels)) {
+      const auto joined = TransformerMatMulLayer::join({&desc->linear1, &desc->linearGate}, true);
+      joinedUp = std::make_unique<TransformerMatMulLayer>(handle, &joined);
+    } else {
+      linear1 = std::make_unique<TransformerMatMulLayer>(handle, &desc->linear1);
+      linearGate = std::make_unique<TransformerMatMulLayer>(handle, &desc->linearGate);
+    }
   }
 
   ~TransformerFFNBlock() {
@@ -2767,52 +3008,56 @@ struct TransformerFFNBlock {
     preLN.apply(handle, batchSize, trunk, trunkScratch, mask);
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D("OPENCL FFN RMSNorm out", handle, trunkScratch, batchSize, numChannels, mask);
+    debugPrint3D("OPENCL FFN RMSNorm out", handle, trunkScratch, batchSize, numChannels, mask, paddedNNXYLen);
 #endif
 
-    // Step 2: linear1 projection -> ffn buffer
     SizedBuf<cl_mem> ffnBuf(scratch->allocator, scratch->getBufSizeXY(ffnChannels));
-    linear1.apply(handle, batchSize, trunkScratch, ffnBuf.buf, mask, convWorkspace);
+    if(joinedUp) {
+      joinedUp->project(handle, batchSize, trunkScratch, ffnBuf.buf, ProjectionEpilogue::SwiGLU);
+    } else {
+      // Step 2: linear1 projection -> ffn buffer
+      linear1->apply(handle, batchSize, trunkScratch, ffnBuf.buf, mask, convWorkspace);
 
-    // Non-SwiGLU FFN is rejected at construction, so useSwiGLU is guaranteed true here.
-    // Step 2b: gate projection
-    SizedBuf<cl_mem> gateBuf(scratch->allocator, scratch->getBufSizeXY(ffnChannels));
-    linearGate->apply(handle, batchSize, trunkScratch, gateBuf.buf, mask, convWorkspace);
+      // Non-SwiGLU FFN is rejected at construction, so useSwiGLU is guaranteed true here.
+      // Step 2b: gate projection
+      SizedBuf<cl_mem> gateBuf(scratch->allocator, scratch->getBufSizeXY(ffnChannels));
+      linearGate->apply(handle, batchSize, trunkScratch, gateBuf.buf, mask, convWorkspace);
 
-    // Step 3: SwiGLU: output = SiLU(linear1) * gate (no mask needed, inputs already masked)
-    int totalSize = checkedTotalElts(batchSize, ffnChannels, paddedNNXYLen, "OpenCL SwiGLU");
-    cl_int err;
-    MAYBE_EVENT;
-    err = OpenCLHelpers::doSwiGLU(
-      handle->transformerSwiGLUKernel, handle->commandQueue, handle->tuneParams,
-      ffnBuf.buf, gateBuf.buf, ffnBuf.buf, totalSize, MAYBE_EVENTREF
-    );
-    CHECK_ERR(err);
-    MAYBE_PROFILE("SwiGLU");
-    MAYBE_FREE_EVENT;
+      // Step 3: SwiGLU: output = SiLU(linear1) * gate (no mask needed, inputs already masked)
+      int totalSize = checkedTotalElts(batchSize, ffnChannels, paddedNNXYLen, "OpenCL SwiGLU");
+      cl_int err;
+      MAYBE_EVENT;
+      err = OpenCLHelpers::doSwiGLU(
+        handle->transformerSwiGLUKernel, handle->commandQueue, handle->tuneParams,
+        ffnBuf.buf, gateBuf.buf, ffnBuf.buf, totalSize, MAYBE_EVENTREF
+      );
+      CHECK_ERR(err);
+      MAYBE_PROFILE("SwiGLU");
+      MAYBE_FREE_EVENT;
+    }
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D("OPENCL FFN SwiGLU", handle, ffnBuf.buf, batchSize, ffnChannels, mask);
+    debugPrint3D("OPENCL FFN SwiGLU", handle, ffnBuf.buf, batchSize, ffnChannels, mask, paddedNNXYLen);
 #endif
 
     // Step 4: linear2 projection: ffnBuf (N, ffnC, H, W) -> trunkScratch (N, C, H, W)
+    if(handle->getTransformerProjectionKernel() &&
+      TransformerMatMulLayer::fitsProjection(handle, paddedNNXYLen, numChannels, ffnChannels)) {
+      linear2.project(handle, batchSize, ffnBuf.buf, trunk, ProjectionEpilogue::Residual);
+      return;
+    }
     linear2.apply(handle, batchSize, ffnBuf.buf, trunkScratch, mask, convWorkspace);
 
     // Step 5: Add residual
     addPointWise(handle, trunk, trunkScratch, checkedTotalElts(batchSize, numChannels, paddedNNXYLen, "OpenCL addPointWise"));
 
 #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D("OPENCL FFN residual", handle, trunk, batchSize, numChannels, mask);
+    debugPrint3D("OPENCL FFN residual", handle, trunk, batchSize, numChannels, mask, paddedNNXYLen);
 #endif
   }
 
-  ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
-    ConvWorkspaceEltsNeeded maxElts;
-    maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts, linear1.requiredConvWorkspaceElts(handle, maxBatchSize));
-    if(linearGate)
-      maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts, linearGate->requiredConvWorkspaceElts(handle, maxBatchSize));
-    maxElts = ConvWorkspaceEltsNeeded::getMax(maxElts, linear2.requiredConvWorkspaceElts(handle, maxBatchSize));
-    return maxElts;
+  ConvWorkspaceEltsNeeded requiredConvWorkspaceElts(ComputeHandleInternal*, size_t) const {
+    return ConvWorkspaceEltsNeeded();
   }
 
   TransformerFFNBlock() = delete;
@@ -2823,6 +3068,23 @@ struct TransformerFFNBlock {
 
 //--------------------------------------------------------------
 
+static bool isPointwise(const ConvLayerDesc& conv) {
+  return conv.convXSize == 1 && conv.convYSize == 1;
+}
+
+static bool canPackYStack(const vector<pair<int,unique_ptr_void>>& blocks) {
+  return !blocks.empty() && std::all_of(blocks.begin(), blocks.end(), [](const auto& block) {
+    if(block.first == TRANSFORMER_ATTENTION_BLOCK_KIND)
+      return !static_cast<const TransformerAttentionDesc*>(block.second.get())->graphAttention;
+    if(block.first == TRANSFORMER_FFN_BLOCK_KIND)
+      return true;
+    if(block.first != NESTED_BOTTLENECK_BLOCK_KIND)
+      return false;
+    const auto* nested = static_cast<const NestedBottleneckResidualBlockDesc*>(block.second.get());
+    return isPointwise(nested->preConv) && isPointwise(nested->postConv) && canPackYStack(nested->blocks);
+  });
+}
+
 BlockStack::BlockStack(
   ComputeHandleInternal* handle,
   const std::vector<std::pair<int, unique_ptr_void>>& descBlocks,
@@ -2830,7 +3092,9 @@ BlockStack::BlockStack(
   int trunkChannels,
   int nnX,
   int nnY,
-  bool useFP16
+  bool useFP16,
+  const vector<int>& inheritedPoints,
+  bool packOuterY
 ) :
   numBlocks(nBlocks),
   trunkNumChannels(trunkChannels),
@@ -2838,6 +3102,61 @@ BlockStack::BlockStack(
   nnYLen(nnY)
 {
   testAssert(descBlocks.size() == numBlocks);
+  fullLen = handle->paddedNNXYLen;
+  Global::CustomScopeGuard restoreSpatialLen([&]() { handle->paddedNNXYLen = fullLen; });
+  vector<int> gather = inheritedPoints;
+  const bool packInnerY = handle->computeContext->packY && nnXLen == nnYLen &&
+    !descBlocks.empty() && descBlocks[0].first == TRANSFORMER_ATTENTION_BLOCK_KIND &&
+    std::all_of(descBlocks.begin(), descBlocks.end(), [](const auto& block) {
+      return block.first == TRANSFORMER_ATTENTION_BLOCK_KIND || block.first == TRANSFORMER_FFN_BLOCK_KIND;
+    });
+  const bool graphAttention = !descBlocks.empty() && descBlocks[0].first == TRANSFORMER_ATTENTION_BLOCK_KIND &&
+    static_cast<const TransformerAttentionDesc*>(descBlocks[0].second.get())->graphAttention;
+  if(inheritedPoints.empty() && (graphAttention || packInnerY || packOuterY)) {
+    if(graphAttention)
+      gather = BentYGraph::geometry(nnXLen).points;
+    else {
+      for(int y = 0; y < nnYLen; y++)
+        for(int x = 0; x < nnXLen - y; x++)
+          gather.push_back(y * nnXLen + x);
+    }
+    vector<int> scatter(fullLen, -1);
+    for(size_t i = 0; i < gather.size(); i++)
+      scatter[gather[i]] = static_cast<int>(i);
+    packedLen = handle->tuneParams.getPaddedNNXYLen(static_cast<int>(gather.size()), 1,
+                                                  handle->usingFP16TensorCoresFor1x1);
+    gather.resize(packedLen, -1);
+    cl_int err;
+    cl_mem gatherBuffer = clCreateBuffer(handle->clContext,CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,
+                                         gather.size()*sizeof(int),gather.data(),&err);
+    CHECK_ERR(err);
+    gatherMap = gatherBuffer;
+    cl_mem scatterBuffer = clCreateBuffer(handle->clContext,CL_MEM_READ_ONLY|CL_MEM_COPY_HOST_PTR,
+                                          scatter.size()*sizeof(int),scatter.data(),&err);
+    CHECK_ERR(err);
+    scatterMap = scatterBuffer;
+    // Move storage bits directly, including FP16 subnormals.
+    const char* source = R"CLC(
+      #if PRECISION_STORAGE == 16
+        typedef ushort StorageBits;
+      #else
+        typedef uint StorageBits;
+      #endif
+      __kernel void remap(__global const StorageBits* a, __global StorageBits* b, __global const int* map, int fromLen, int toLen) {
+        int i=get_global_id(0), j=map[i%toLen];
+        b[i] = j < 0 ? 0 : a[(i / toLen) * fromLen + j];
+      }
+    )CLC";
+    const string remapOptions = handle->usingFP16Storage ? OpenCLKernels::fp16StorageDefine : "";
+    CLProgram program = OpenCLHelpers::compileProgram(
+      "packedRemapProgram",handle->clContext,{handle->deviceId},source,remapOptions
+    );
+    cl_kernel kernel = clCreateKernel(program,"remap",&err);
+    CHECK_ERR(err);
+    remapKernel = kernel;
+    handle->paddedNNXYLen = packedLen;
+  }
+
   for(int i = 0; i<numBlocks; i++) {
     if(descBlocks[i].first == ORDINARY_BLOCK_KIND) {
       ResidualBlockDesc* blockDesc = (ResidualBlockDesc*)descBlocks[i].second.get();
@@ -2873,7 +3192,8 @@ BlockStack::BlockStack(
           blockDesc,
           nnXLen,
           nnYLen,
-          useFP16
+          useFP16,
+          gather
         )
       );
       blocks.emplace_back(NESTED_BOTTLENECK_BLOCK_KIND,std::move(blockPtr));
@@ -2881,7 +3201,7 @@ BlockStack::BlockStack(
     else if(descBlocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
       TransformerAttentionDesc* blockDesc = (TransformerAttentionDesc*)descBlocks[i].second.get();
       unique_ptr_void blockPtr = make_unique_void(
-        new TransformerAttentionBlock(handle, blockDesc, nnXLen, nnYLen)
+        new TransformerAttentionBlock(handle, blockDesc, nnXLen, nnYLen, gather)
       );
       blocks.emplace_back(TRANSFORMER_ATTENTION_BLOCK_KIND, std::move(blockPtr));
     }
@@ -2896,9 +3216,6 @@ BlockStack::BlockStack(
       ASSERT_UNREACHABLE;
     }
   }
-}
-
-BlockStack::~BlockStack() {
 }
 
 ConvWorkspaceEltsNeeded BlockStack::requiredConvWorkspaceElts(ComputeHandleInternal* handle, size_t maxBatchSize) const {
@@ -2943,9 +3260,35 @@ void BlockStack::apply(
   cl_mem convWorkspace,
   cl_mem convWorkspace2
 ) const {
+  if(packedLen == 0) {
+    applyBlocks(handle,scratch,batchSize,trunk,trunkScratch,mask,maskSum,convWorkspace,convWorkspace2);
+    return;
+  }
+
+  scratch = getPackedScratch(handle,batchSize);
+  SizedBuf<cl_mem> packed(scratch->allocator,scratch->getBufSizeXY(trunkNumChannels));
+  SizedBuf<cl_mem> packedScratch(scratch->allocator,scratch->getBufSizeXY(trunkNumChannels));
+  SizedBuf<cl_mem> packedMask(scratch->allocator,scratch->getBufSizeXY(1));
+  remap(handle,trunk,packed.buf,gatherMap,fullLen,packedLen,batchSize*trunkNumChannels);
+  remap(handle,mask,packedMask.buf,gatherMap,fullLen,packedLen,batchSize);
+  applyBlocks(handle,scratch,batchSize,packed.buf,packedScratch.buf,packedMask.buf,maskSum,convWorkspace,convWorkspace2);
+  remap(handle,packed.buf,trunk,scatterMap,packedLen,fullLen,batchSize*trunkNumChannels);
+}
+
+void BlockStack::applyBlocks(
+  ComputeHandleInternal* handle,
+  ScratchBuffers* scratch,
+  int batchSize,
+  cl_mem trunk,
+  cl_mem trunkScratch,
+  cl_mem mask,
+  cl_mem maskSum,
+  cl_mem convWorkspace,
+  cl_mem convWorkspace2
+) const {
   for(int i = 0; i<blocks.size(); i++) {
 #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D("OPENCL Blockstack block " + Global::intToString(i), handle, trunk, batchSize, trunkNumChannels, mask);
+    debugPrint3D("OPENCL Blockstack block " + Global::intToString(i), handle, trunk, batchSize, trunkNumChannels, mask, packedLen > 0 ? packedLen : fullLen);
 #endif
 
     if(blocks[i].first == ORDINARY_BLOCK_KIND) {
@@ -3072,6 +3415,7 @@ struct Trunk {
   std::unique_ptr<ConvLayer> initialConv;
   std::unique_ptr<MatMulLayer> initialMatMul;
   std::unique_ptr<SGFMetadataEncoder> sgfMetadataEncoder;
+  const bool keepPacked;
   const BlockStack blocks;
   std::unique_ptr<BatchNormLayer> trunkTipBN;
   std::unique_ptr<RMSNormLayer> trunkTipRMSNorm;
@@ -3086,7 +3430,8 @@ struct Trunk {
     int maxBatchSize,
     int nnX,
     int nnY,
-    bool useFP16
+    bool useFP16,
+    bool keepPacked_
   ) :
     name(desc->name),
     modelVersion(desc->modelVersion),
@@ -3098,7 +3443,8 @@ struct Trunk {
     nnXLen(nnX),
     nnYLen(nnY),
     paddedNNXYLen(handle->paddedNNXYLen),
-    blocks(handle,desc->blocks,desc->numBlocks,desc->trunkNumChannels,nnX,nnY,useFP16)
+    keepPacked(keepPacked_),
+    blocks(handle,desc->blocks,desc->numBlocks,desc->trunkNumChannels,nnX,nnY,useFP16,{},keepPacked)
   {
     checkBufferSize(maxBatchSize,nnXLen,nnYLen,trunkNumChannels);
     checkBufferSize(maxBatchSize,nnXLen,nnYLen,midNumChannels);
@@ -3111,6 +3457,9 @@ struct Trunk {
       sgfMetadataEncoder = std::make_unique<SGFMetadataEncoder>(handle,&desc->sgfMetadataEncoder);
       testAssert(sgfMetadataEncoder->mul3.outChannels == initialMatMul->outChannels);
     }
+    Global::CustomScopeGuard restoreSpatialLen([&]() { handle->paddedNNXYLen = paddedNNXYLen; });
+    if(keepPacked)
+      handle->paddedNNXYLen = blocks.packedLen;
     if(desc->trunkNormKind == TRUNK_NORM_KIND_STANDARD) {
       trunkTipBN = std::make_unique<BatchNormLayer>(handle,&desc->trunkTipBN,&desc->trunkTipActivation,useFP16);
     }
@@ -3132,7 +3481,7 @@ struct Trunk {
     return maxElts;
   }
 
-  void apply(
+  void applyStem(
     ComputeHandleInternal* handle,
     ScratchBuffers* scratch,
     int batchSize,
@@ -3141,39 +3490,49 @@ struct Trunk {
     cl_mem inputMeta,
     cl_mem trunk,
     cl_mem mask,
-    cl_mem maskSum,
     cl_mem convWorkspace,
     cl_mem convWorkspace2
   ) const {
 
-    SizedBuf<cl_mem> trunkScratch(scratch->allocator, scratch->getBufSizeXY(trunkNumChannels));
+    SizedBuf<cl_mem> bias(scratch->allocator, scratch->getBufSizeFloat(trunkNumChannels));
 
     initialConv->apply(handle,batchSize,input,trunk,convWorkspace,convWorkspace2);
 
     #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D(string("Initial bin features"), handle, input, batchSize, initialConv->inChannels);
-    debugPrint3D(string("After initial conv"), handle, trunk, batchSize, trunkNumChannels);
+    debugPrint3D(string("Initial bin features"), handle, input, batchSize, initialConv->inChannels, mask, paddedNNXYLen);
+    debugPrint3D(string("After initial conv"), handle, trunk, batchSize, trunkNumChannels, mask, paddedNNXYLen);
     #endif
 
-    //The matmul and metadata encoder outputs are FP32 per batch and channel, so they get their own buffer.
-    //Writing them into trunkScratch would leave FP32 bit patterns in its spatial padding, which no later kernel
-    //overwrites, and the residual adds would carry them into the trunk as arbitrary FP16 values, including inf/NaN.
-    SizedBuf<cl_mem> channelBiases(scratch->allocator, scratch->getBufSizeFloat(trunkNumChannels));
-    initialMatMul->apply(handle,batchSize,inputGlobal,channelBiases.buf);
+    initialMatMul->apply(handle,batchSize,inputGlobal,bias.buf);
     //Then accumulate it into trunk, broadcasting during the process
-    addChannelBiases(handle, trunk, channelBiases.buf, batchSize * trunkNumChannels, paddedNNXYLen);
+    addChannelBiases(handle, trunk, bias.buf, batchSize * trunkNumChannels, paddedNNXYLen);
 
     if(sgfMetadataEncoder != nullptr) {
       testAssert(inputMeta != NULL);
-      sgfMetadataEncoder->apply(handle,scratch,batchSize,inputMeta,channelBiases.buf);
+      sgfMetadataEncoder->apply(handle,scratch,batchSize,inputMeta,bias.buf);
       //Then accumulate it into trunk, broadcasting during the process
-      addChannelBiases(handle, trunk, channelBiases.buf, batchSize * trunkNumChannels, paddedNNXYLen);
+      addChannelBiases(handle, trunk, bias.buf, batchSize * trunkNumChannels, paddedNNXYLen);
     }
     else {
       testAssert(inputMeta == NULL);
     }
+  }
 
-    blocks.apply(handle,scratch,batchSize,trunk,trunkScratch.buf,mask,maskSum,convWorkspace,convWorkspace2);
+  void applyBlocks(
+    ComputeHandleInternal* handle,
+    ScratchBuffers* scratch,
+    int batchSize,
+    cl_mem trunk,
+    cl_mem mask,
+    cl_mem maskSum,
+    cl_mem convWorkspace,
+    cl_mem convWorkspace2
+  ) const {
+    SizedBuf<cl_mem> trunkScratch(scratch->allocator, scratch->getBufSizeXY(trunkNumChannels));
+    if(keepPacked)
+      blocks.applyBlocks(handle,scratch,batchSize,trunk,trunkScratch.buf,mask,maskSum,convWorkspace,convWorkspace2);
+    else
+      blocks.apply(handle,scratch,batchSize,trunk,trunkScratch.buf,mask,maskSum,convWorkspace,convWorkspace2);
 
     if(trunkNormKind == TRUNK_NORM_KIND_STANDARD) {
       trunkTipBN->apply(handle,batchSize,trunk,trunk,mask);
@@ -3184,7 +3543,8 @@ struct Trunk {
     }
 
     #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D(string("Trunk tip"), handle, trunk, batchSize, trunkNumChannels);
+    debugPrint3D(string("Trunk tip"), handle, trunk, batchSize, trunkNumChannels, mask,
+                 keepPacked ? blocks.packedLen : paddedNNXYLen);
     #endif
   }
 
@@ -3282,8 +3642,8 @@ struct PolicyHead {
     gpoolToBiasMul->apply(handle,batchSize,gpoolConcat.buf,gpoolBias.buf);
 
     #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D(string("p1 pre-gpool-sum"), handle, p1Out.buf, batchSize, p1Channels);
-    debugPrint3D(string("g1 pre-gpool"), handle, gpoolOut.buf, batchSize, g1Channels);
+    debugPrint3D(string("p1 pre-gpool-sum"), handle, p1Out.buf, batchSize, p1Channels, mask, paddedNNXYLen);
+    debugPrint3D(string("g1 pre-gpool"), handle, gpoolOut.buf, batchSize, g1Channels, mask, paddedNNXYLen);
     debugPrint2D(string("g1 pooled"), handle, gpoolConcat.buf, batchSize, g1Channels*3);
     debugPrint2D(string("g1 biases"), handle, gpoolBias.buf, batchSize, p1Channels);
     #endif
@@ -3303,8 +3663,8 @@ struct PolicyHead {
     }
 
     #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D(string("p1 after-gpool-sum"), handle, p1Out.buf, batchSize, p1Channels);
-    debugPrint3D(string("p2"), handle, policy, batchSize, p2Channels);
+    debugPrint3D(string("p1 after-gpool-sum"), handle, p1Out.buf, batchSize, p1Channels, mask, paddedNNXYLen);
+    debugPrint3D(string("p2"), handle, policy, batchSize, p2Channels, mask, paddedNNXYLen);
     debugPrint2D(string("p2pass"), handle, policyPass, batchSize, 1);
     #endif
   }
@@ -3409,9 +3769,9 @@ struct ValueHead {
     sv3Bias->apply(handle,batchSize,scoreValue);
 
     #ifdef DEBUG_INTERMEDIATE_VALUES
-    debugPrint3D(string("v1"), handle, v1Out.buf, batchSize, v1Channels);
-    debugPrint2D(string("v1 pooled"), handle, v1Mean.buf, batchSize, v1Channels);
-    debugPrint2D(string("v2"), handle, v2Out.buf, batchSize, v1Channels);
+    debugPrint3D(string("v1"), handle, v1Out.buf, batchSize, v1Channels, mask, paddedNNXYLen);
+    debugPrint2D(string("v1 pooled"), handle, v1Mean.buf, batchSize, v1Channels*3);
+    debugPrint2D(string("v2"), handle, v2Out.buf, batchSize, v2Channels);
     #endif
 
     vOwnershipConv->apply(handle,batchSize,v1Out.buf,ownership,convWorkspace,convWorkspace2);
@@ -3537,7 +3897,14 @@ struct Model {
     checkBufferSize(maxBatchSize,nnXLen,nnYLen,numOwnershipChannels);
 
     bool useFP16 = handle->usingFP16Storage;
-    trunk = std::make_unique<Trunk>(handle,&desc->trunk,maxBatchSize,nnXLen,nnYLen,useFP16);
+    const bool keepPacked = handle->computeContext->packY && nnXLen == nnYLen &&
+      isPointwise(desc->policyHead.p1Conv) && isPointwise(desc->policyHead.g1Conv) &&
+      isPointwise(desc->policyHead.p2Conv) && isPointwise(desc->valueHead.v1Conv) &&
+      isPointwise(desc->valueHead.vOwnershipConv) && canPackYStack(desc->trunk.blocks);
+    trunk = std::make_unique<Trunk>(handle,&desc->trunk,maxBatchSize,nnXLen,nnYLen,useFP16,keepPacked);
+    Global::CustomScopeGuard restoreSpatialLen([&]() { handle->paddedNNXYLen = paddedNNXYLen; });
+    if(keepPacked)
+      handle->paddedNNXYLen = trunk->blocks.packedLen;
     policyHead = std::make_unique<PolicyHead>(handle,&desc->policyHead,nnXLen,nnYLen,useFP16);
     valueHead = std::make_unique<ValueHead>(handle,&desc->valueHead,nnXLen,nnYLen,useFP16);
   }
@@ -3629,44 +3996,51 @@ struct Model {
 
     computeMaskSums(handle,mask,maskSum,batchSize,paddedNNXYLen);
 
-    trunk->apply(
-      handle,
-      scratch,
-      batchSize,
-      input,
-      inputGlobal,
-      inputMeta,
-      trunkBuf,
-      mask,
-      maskSum,
-      convWorkspace,
-      convWorkspace2
-    );
-    policyHead->apply(
-      handle,
-      scratch,
-      batchSize,
-      mask,
-      maskSum,
-      trunkBuf,
-      policyPass,
-      policy,
-      convWorkspace,
-      convWorkspace2
-    );
-    valueHead->apply(
-      handle,
-      scratch,
-      batchSize,
-      mask,
-      maskSum,
-      trunkBuf,
-      value,
-      scoreValue,
-      ownership,
-      convWorkspace,
-      convWorkspace2
-    );
+    trunk->applyStem(handle,scratch,batchSize,input,inputGlobal,inputMeta,trunkBuf,mask,convWorkspace,convWorkspace2);
+
+    if(!trunk->keepPacked) {
+      applyTrunkAndHeads(handle,scratch,batchSize,trunkBuf,mask,maskSum,policyPass,policy,
+                         value,scoreValue,ownership,convWorkspace,convWorkspace2);
+      return;
+    }
+
+    // The pointwise trunk and heads share one packed layout. The dense mask sum
+    // still gives the exact playable area of each row on a mixed-size batch.
+    const auto& blocks = trunk->blocks;
+    scratch = blocks.getPackedScratch(handle,batchSize);
+    SizedBuf<cl_mem> packedTrunk(scratch->allocator,scratch->getBufSizeXY(trunk->trunkNumChannels));
+    SizedBuf<cl_mem> packedMask(scratch->allocator,scratch->getBufSizeXY(1));
+    SizedBuf<cl_mem> packedPolicy(scratch->allocator,scratch->getBufSizeXY(policyHead->p2Channels));
+    SizedBuf<cl_mem> packedOwnership(scratch->allocator,scratch->getBufSizeXY(valueHead->ownershipChannels));
+    blocks.remap(handle,trunkBuf,packedTrunk.buf,blocks.gatherMap,paddedNNXYLen,blocks.packedLen,
+                 batchSize*trunk->trunkNumChannels);
+    blocks.remap(handle,mask,packedMask.buf,blocks.gatherMap,paddedNNXYLen,blocks.packedLen,batchSize);
+    applyTrunkAndHeads(handle,scratch,batchSize,packedTrunk.buf,packedMask.buf,maskSum,policyPass,packedPolicy.buf,
+                       value,scoreValue,packedOwnership.buf,convWorkspace,convWorkspace2);
+    blocks.remap(handle,packedPolicy.buf,policy,blocks.scatterMap,blocks.packedLen,paddedNNXYLen,
+                 batchSize*policyHead->p2Channels);
+    blocks.remap(handle,packedOwnership.buf,ownership,blocks.scatterMap,blocks.packedLen,paddedNNXYLen,
+                 batchSize*valueHead->ownershipChannels);
+  }
+
+  void applyTrunkAndHeads(
+    ComputeHandleInternal* handle,
+    ScratchBuffers* scratch,
+    int batchSize,
+    cl_mem trunkBuf,
+    cl_mem mask,
+    cl_mem maskSum,
+    cl_mem policyPass,
+    cl_mem policy,
+    cl_mem value,
+    cl_mem scoreValue,
+    cl_mem ownership,
+    cl_mem convWorkspace,
+    cl_mem convWorkspace2
+  ) const {
+    trunk->applyBlocks(handle,scratch,batchSize,trunkBuf,mask,maskSum,convWorkspace,convWorkspace2);
+    policyHead->apply(handle,scratch,batchSize,mask,maskSum,trunkBuf,policyPass,policy,convWorkspace,convWorkspace2);
+    valueHead->apply(handle,scratch,batchSize,mask,maskSum,trunkBuf,value,scoreValue,ownership,convWorkspace,convWorkspace2);
   }
 
 };
@@ -3805,7 +4179,7 @@ struct ComputeHandle {
     policySize(NNPos::getPolicySize(nnXLen, nnYLen)),
     inputsUseNHWC(inputsUseNHWC_)
   {
-    handle = std::make_unique<ComputeHandleInternal>(context, gpuIdx, inputsUseNHWC);
+    handle = std::make_unique<ComputeHandleInternal>(context, gpuIdx, inputsUseNHWC, maxBatchSize);
     model = std::make_unique<Model>(handle.get(), &(loadedModel->modelDesc), maxBatchSize, nnXLen, nnYLen);
     scratch = std::make_unique<ScratchBuffers>(handle.get(), maxBatchSize);
     buffers = std::make_unique<Buffers>(handle.get(), *model);
@@ -4190,7 +4564,8 @@ void NeuralNet::getOutput(
     buffers->convWorkspace2
   );
 
-  cl_bool blocking = CL_TRUE;
+  // Queue result reads together; the final ownership read waits for all of them.
+  cl_bool blocking = CL_FALSE;
   err = clEnqueueReadBuffer(
     handle->commandQueue, buffers->policyPass, blocking, 0,
     inputBuffers->singlePolicyPassResultElts*sizeof(float)*batchSize, inputBuffers->policyPassResults, 0, NULL, NULL
@@ -4200,8 +4575,9 @@ void NeuralNet::getOutput(
   // Read back policy (spatial) - GPU buffer is padded, need to unpad
   size_t paddedPolicyElts = (size_t)numPolicyChannels * paddedNNXYLen * batchSize;
   if(useFP16Storage) {
+    // Half-to-float conversion below needs the policy read to finish first.
     err = clEnqueueReadBuffer(
-      handle->commandQueue, buffers->policy, blocking, 0,
+      handle->commandQueue, buffers->policy, CL_TRUE, 0,
       paddedPolicyElts * sizeof(half_t), inputBuffers->policyResultsHalf, 0, NULL, NULL
     );
     CHECK_ERR(err);
@@ -4245,7 +4621,7 @@ void NeuralNet::getOutput(
   size_t paddedOwnershipElts = (size_t)gpuHandle->model->numOwnershipChannels * paddedNNXYLen * batchSize;
   if(useFP16Storage) {
     err = clEnqueueReadBuffer(
-      handle->commandQueue, buffers->ownership, blocking, 0,
+      handle->commandQueue, buffers->ownership, CL_TRUE, 0,
       paddedOwnershipElts * sizeof(half_t), inputBuffers->ownershipResultsHalf, 0, NULL, NULL
     );
     CHECK_ERR(err);
@@ -4263,7 +4639,7 @@ void NeuralNet::getOutput(
   else {
     if(paddedNNXYLen == nnXYLen) {
       err = clEnqueueReadBuffer(
-        handle->commandQueue, buffers->ownership, blocking, 0,
+        handle->commandQueue, buffers->ownership, CL_TRUE, 0,
         inputBuffers->singleOwnershipResultElts*sizeof(float)*batchSize, inputBuffers->ownershipResults, 0, NULL, NULL
       );
       CHECK_ERR(err);

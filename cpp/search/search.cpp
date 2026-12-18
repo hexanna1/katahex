@@ -11,7 +11,9 @@
 #include "../core/fancymath.h"
 #include "../core/test.h"
 #include "../core/timer.h"
+#ifndef KATAHEX
 #include "../game/graphhash.h"
+#endif
 #include "../search/distributiontable.h"
 #include "../search/patternbonustable.h"
 #include "../search/searchnode.h"
@@ -40,9 +42,13 @@ SearchThread::SearchThread(int tIdx, const Search& search)
   :threadIdx(tIdx),
    pla(search.rootPla),board(search.rootBoard),
    history(search.rootHistory),
+#ifndef KATAHEX
    graphHash(search.rootGraphHash),
+#endif
    graphPath(),
+#ifndef KATAHEX
    shouldCountPlayout(false),
+#endif
    rand(makeSeed(search,tIdx)),
    nnResultBuf(),
    statsBuf(),
@@ -67,17 +73,25 @@ SearchThread::~SearchThread() {
 static const double VALUE_WEIGHT_DEGREES_OF_FREEDOM = 3.0;
 
 Search::Search(const SearchParams& params, NNEvaluator* nnEval, Logger* lg, const string& rSeed)
+#ifndef KATAHEX
   :Search(params,nnEval,NULL,lg,rSeed)
 {}
 Search::Search(const SearchParams& params, NNEvaluator* nnEval, NNEvaluator* humanEval, Logger* lg, const string& rSeed)
+#endif
   :rootPla(P_BLACK),
    rootBoard(),
    rootHistory(),
+#ifndef KATAHEX
    rootGraphHash(),
+#endif
    rootHintLoc(Board::NULL_LOC),
-   avoidMoveUntilByLocBlack(),avoidMoveUntilByLocWhite(),avoidMoveUntilRescaleRoot(false),
+   avoidMoveUntilByLocBlack(),avoidMoveUntilByLocWhite(),
+#ifndef KATAHEX
+   avoidMoveUntilRescaleRoot(false),
+#endif
    rootFocus(nullptr),rootFocusCleanupMutex(),rootFocusToCleanUp(),
    rootSymmetries(),
+#ifndef KATAHEX
    rootPruneOnlySymmetries(),
    rootSafeArea(NULL),
    recentScoreCenter(0.0),
@@ -85,21 +99,30 @@ Search::Search(const SearchParams& params, NNEvaluator* nnEval, NNEvaluator* hum
    mirrorAdvantage(0.0),
    mirrorCenterSymmetryError(1e10),
    alwaysIncludeOwnerMap(false),
+#endif
    searchParams(params),numSearchesBegun(0),searchNodeAge(0),
    plaThatSearchIsFor(C_EMPTY),plaThatSearchIsForLastSearch(C_EMPTY),
+#ifndef KATAHEX
    visitCapForBlack(0),visitCapForWhite(0),
+#endif
    lastSearchNumPlayouts(0),
    effectiveSearchTimeCarriedOver(0.0),
    randSeed(rSeed),
+#ifndef KATAHEX
    rootKoHashTable(NULL),
+#endif
    valueWeightDistribution(NULL),
    patternBonusTable(NULL),
    externalPatternBonusTable(nullptr),
+#ifndef KATAHEX
    evalCache(nullptr),
+#endif
    nonSearchRand(rSeed + string("$nonSearchRand")),
    logger(lg),
    nnEvaluator(nnEval),
+#ifndef KATAHEX
    humanEvaluator(humanEval),
+#endif
    nnXLen(),
    nnYLen(),
    policySize(),
@@ -121,6 +144,7 @@ Search::Search(const SearchParams& params, NNEvaluator* nnEval, NNEvaluator* hum
   testAssert(nnYLen > 0 && nnYLen <= NNPos::MAX_BOARD_LEN);
   policySize = NNPos::getPolicySize(nnXLen,nnYLen);
 
+#ifndef KATAHEX
   if(humanEvaluator != NULL) {
     if(humanEvaluator->getNNXLen() != nnXLen || humanEvaluator->getNNYLen() != nnYLen)
       throw StringError("Search::init - humanEval has different nnXLen or nnYLen");
@@ -129,6 +153,7 @@ Search::Search(const SearchParams& params, NNEvaluator* nnEval, NNEvaluator* hum
   rootKoHashTable = new KoHashTable();
 
   rootSafeArea = new Color[Board::MAX_ARR_SIZE];
+#endif
 
   valueWeightDistribution = new DistributionTable(
     [](double z) { return FancyMath::tdistpdf(z,VALUE_WEIGHT_DEGREES_OF_FREEDOM); },
@@ -142,9 +167,13 @@ Search::Search(const SearchParams& params, NNEvaluator* nnEval, NNEvaluator* hum
   nodeTable = new SearchNodeTable(params.nodeTableShardsPowerOfTwo);
   mutexPool = new MutexPool(nodeTable->mutexPool->getNumMutexes());
 
+#ifdef KATAHEX
+  rootHistory.clear(rootBoard,rootPla,Rules());
+#else
   rootHistory.clear(rootBoard,rootPla,Rules(),0);
   applyHistoryModesToRootHistory();
   rootKoHashTable->recompute(rootHistory);
+#endif
 }
 
 Search::~Search() {
@@ -152,8 +181,10 @@ Search::~Search() {
 
   cleanUpOldRootFocus();
   delete rootFocus.load(std::memory_order_acquire);
+#ifndef KATAHEX
   delete[] rootSafeArea;
   delete rootKoHashTable;
+#endif
   delete valueWeightDistribution;
 
   delete nodeTable;
@@ -177,6 +208,7 @@ Player Search::getPlayoutDoublingAdvantagePla() const {
   return searchParams.playoutDoublingAdvantagePla == C_EMPTY ? plaThatSearchIsFor : searchParams.playoutDoublingAdvantagePla;
 }
 
+#ifndef KATAHEX
 Player Search::getVisitCappedPla() const {
   if(searchParams.visitCapContempt <= 0)
     return C_EMPTY;
@@ -215,14 +247,17 @@ void Search::applyHistoryModesToRootHistory() {
   }
 }
 
+#endif
 void Search::setPosition(Player pla, const Board& board, const BoardHistory& history) {
   clearSearch();
   rootPla = pla;
   plaThatSearchIsFor = C_EMPTY;
   rootBoard = board;
   rootHistory = history;
+#ifndef KATAHEX
   applyHistoryModesToRootHistory();
   rootKoHashTable->recompute(rootHistory);
+#endif
   avoidMoveUntilByLocBlack.clear();
   avoidMoveUntilByLocWhite.clear();
   setRootFocus(std::vector<Loc>(), std::vector<double>(), 0.0);
@@ -232,11 +267,15 @@ void Search::setPlayerAndClearHistory(Player pla) {
   clearSearch();
   rootPla = pla;
   plaThatSearchIsFor = C_EMPTY;
+#ifdef KATAHEX
+  rootHistory.clear(rootBoard,rootPla,Rules());
+#else
   rootHistory.restartWithPlayerToMove(rootBoard,rootPla);
   applyHistoryModesToRootHistory();
 
   rootKoHashTable->recompute(rootHistory);
 
+#endif
   //If changing the player alone, don't clear these, leave the user's setting - the user may have tried
   //to adjust the player or will be calling runWholeSearchAndGetMove with a different player and will
   //still want avoid moves to apply.
@@ -249,6 +288,7 @@ void Search::setPlayerIfNew(Player pla) {
     setPlayerAndClearHistory(pla);
 }
 
+#ifndef KATAHEX
 void Search::setKomiIfNew(float newKomi) {
   if(rootHistory.rules.komi != newKomi) {
     clearSearch();
@@ -257,6 +297,7 @@ void Search::setKomiIfNew(float newKomi) {
   applyHistoryModesToRootHistory();
 }
 
+#endif
 void Search::setAvoidMoveUntilByLoc(const std::vector<int>& bVec, const std::vector<int>& wVec) {
   if(avoidMoveUntilByLocBlack == bVec && avoidMoveUntilByLocWhite == wVec)
     return;
@@ -265,10 +306,12 @@ void Search::setAvoidMoveUntilByLoc(const std::vector<int>& bVec, const std::vec
   avoidMoveUntilByLocWhite = wVec;
 }
 
+#ifndef KATAHEX
 void Search::setAvoidMoveUntilRescaleRoot(bool b) {
   avoidMoveUntilRescaleRoot = b;
 }
 
+#endif
 void Search::setRootFocus(const std::vector<Loc>& moves, const std::vector<double>& weights, double prob) {
   assert(moves.size() == weights.size());
   //No need to clear the search. Focus only changes which child is selected by playouts from the root,
@@ -306,6 +349,7 @@ void Search::setRootHintLoc(Loc loc) {
   rootHintLoc = loc;
 }
 
+#ifndef KATAHEX
 void Search::setAlwaysIncludeOwnerMap(bool b) {
   if(!alwaysIncludeOwnerMap && b)
     clearSearch();
@@ -318,19 +362,23 @@ void Search::setRootSymmetryPruningOnly(const std::vector<int>& v) {
   clearSearch();
   rootPruneOnlySymmetries = v;
 }
-
+#endif
 
 void Search::setParams(const SearchParams& params) {
   clearSearch();
   searchParams = params;
+#ifndef KATAHEX
   applyHistoryModesToRootHistory();
+#endif
 }
 
 void Search::setParamsNoClearing(const SearchParams& params) {
   searchParams = params;
+#ifndef KATAHEX
   //Deliberately overrides the "no clearing" if the resolved pass-alive mode actually changes,
   //since in that case no search state is valid to keep.
   applyHistoryModesToRootHistory();
+#endif
 }
 
 void Search::setExternalPatternBonusTable(std::unique_ptr<PatternBonusTable>&& table) {
@@ -346,6 +394,7 @@ void Search::setCopyOfExternalPatternBonusTable(const std::unique_ptr<PatternBon
   setExternalPatternBonusTable(table == nullptr ? nullptr : std::make_unique<PatternBonusTable>(*table));
 }
 
+#ifndef KATAHEX
 void Search::setExternalEvalCache(const std::shared_ptr<EvalCacheTable>& cache) {
   if(cache == evalCache)
     return;
@@ -353,6 +402,7 @@ void Search::setExternalEvalCache(const std::shared_ptr<EvalCacheTable>& cache) 
   evalCache = cache;
 }
 
+#endif
 void Search::setNNEval(NNEvaluator* nnEval) {
   clearSearch();
   nnEvaluator = nnEval;
@@ -361,12 +411,14 @@ void Search::setNNEval(NNEvaluator* nnEval) {
   testAssert(nnXLen > 0 && nnXLen <= NNPos::MAX_BOARD_LEN);
   testAssert(nnYLen > 0 && nnYLen <= NNPos::MAX_BOARD_LEN);
   policySize = NNPos::getPolicySize(nnXLen,nnYLen);
+#ifndef KATAHEX
 
   if(humanEvaluator != NULL) {
     if(humanEvaluator->getNNXLen() != nnXLen || humanEvaluator->getNNYLen() != nnYLen)
       throw StringError("Search::setNNEval - humanEval has different nnXLen or nnYLen");
   }
   applyHistoryModesToRootHistory();
+#endif
 }
 
 void Search::clearSearch() {
@@ -384,6 +436,9 @@ void Search::clearSearch() {
 }
 
 bool Search::isLegalTolerant(Loc moveLoc, Player movePla) const {
+#ifdef KATAHEX
+  return rootBoard.isLegal(moveLoc,movePla);
+#else
   //A move by the player not to move is made after restarting the history (setPlayerAndClearHistory), which removes
   //all ko recapture blocks, so it can never be a pass for ko and must be an ordinary legal move.
   if(movePla != rootPla) {
@@ -391,6 +446,7 @@ bool Search::isLegalTolerant(Loc moveLoc, Player movePla) const {
     return rootBoard.isLegalIgnoringKo(moveLoc,movePla,multiStoneSuicideLegal);
   }
   return rootHistory.isLegalTolerant(rootBoard,moveLoc,movePla);
+#endif
 }
 
 bool Search::isLegalStrict(Loc moveLoc, Player movePla) const {
@@ -398,16 +454,19 @@ bool Search::isLegalStrict(Loc moveLoc, Player movePla) const {
 }
 
 bool Search::makeMove(Loc moveLoc, Player movePla) {
+#ifndef KATAHEX
   return makeMove(moveLoc,movePla,false);
 }
 
 bool Search::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
+#endif
   if(!isLegalTolerant(moveLoc,movePla))
     return false;
 
   if(movePla != rootPla)
     setPlayerAndClearHistory(movePla);
 
+#ifndef KATAHEX
   //If the white handicap bonus changes due to the move, we will also need to recompute everything since this is
   //basically like a change to the komi.
   float oldWhiteHandicapBonusScore = rootHistory.whiteHandicapBonusScore;
@@ -417,6 +476,7 @@ bool Search::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
   rootPla = getOpp(rootPla);
   rootKoHashTable->updateAfterMove(rootHistory);
 
+#endif
   if(rootNode != NULL) {
     SearchNode* child = NULL;
     {
@@ -457,7 +517,11 @@ bool Search::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
 
       //Okay, this is now our new root! Create a copy so as to keep the root out of the node table.
       const bool copySubtreeValueBias = false;
+#ifdef KATAHEX
+      const bool forceNonTerminal = true;
+#else
       const bool forceNonTerminal = rootHistory.isGameFinished; // Make sure the root isn't considered terminal if game would be finished.
+#endif
       rootNode = new SearchNode(*child, forceNonTerminal, copySubtreeValueBias);
       //Sweep over the new root marking it as good (calling NULL function), and then delete anything unmarked.
       //This will include the old copy of the child that we promoted to root.
@@ -472,11 +536,17 @@ bool Search::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
     }
   }
 
+#ifdef KATAHEX
+  rootHistory.makeBoardMoveAssumeLegal(rootBoard,moveLoc,rootPla);
+  rootPla = getOpp(rootPla);
+#endif
+
   //Explicitly clear avoid move arrays and focus moves when we play a move - user needs to respecify them if they want them.
   avoidMoveUntilByLocBlack.clear();
   avoidMoveUntilByLocWhite.clear();
   setRootFocus(std::vector<Loc>(), std::vector<double>(), 0.0);
 
+#ifndef KATAHEX
   //If we're newly inferring some moves as handicap that we weren't before, clear since score will be wrong.
   if(rootHistory.whiteHandicapBonusScore != oldWhiteHandicapBonusScore)
     clearSearch();
@@ -492,6 +562,7 @@ bool Search::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
   if(preventEncore && rootHistory.passWouldEndPhase(rootBoard,rootPla))
     clearSearch();
 
+#endif
   return true;
 }
 
@@ -549,6 +620,9 @@ void Search::runWholeSearch(
   if(searchBegun != NULL)
     (*searchBegun)();
   const int64_t numNonPlayoutVisits = getRootVisits();
+#ifdef KATAHEX
+  const NNOutput* initialRootOutput = rootNode->getNNOutput();
+#endif
 
   //Compute caps on search
   int64_t maxVisits = pondering ? searchParams.maxVisitsPondering : searchParams.maxVisits;
@@ -556,6 +630,7 @@ void Search::runWholeSearch(
   double maxTime = pondering ? searchParams.maxTimePondering : searchParams.maxTime;
 
   {
+#ifndef KATAHEX
     //Possibly reduce computation time, for human friendliness
     if(rootHistory.moveHistory.size() >= 1 && rootHistory.moveHistory[rootHistory.moveHistory.size()-1].loc == Board::PASS_LOC) {
       if(rootHistory.moveHistory.size() >= 3 && rootHistory.moveHistory[rootHistory.moveHistory.size()-3].loc == Board::PASS_LOC)
@@ -564,6 +639,7 @@ void Search::runWholeSearch(
         searchFactor *= searchParams.searchFactorAfterOnePass;
     }
 
+#endif
     if(searchFactor != 1.0) {
       double cap = (double)((int64_t)1L << 62);
       maxVisits = (int64_t)ceil(std::min(cap, maxVisits * searchFactor));
@@ -575,7 +651,8 @@ void Search::runWholeSearch(
   int capThreads = 0x3fffFFFF;
   if(searchParams.minPlayoutsPerThread > 0.0) {
     int64_t numNewPlayouts = std::min(maxVisits - numNonPlayoutVisits, maxPlayouts);
-    double cap = numNewPlayouts / searchParams.minPlayoutsPerThread;
+    // Inherited visits can exceed the new limit. Clamp before converting to an integer.
+    double cap = std::max<int64_t>(0,numNewPlayouts) / searchParams.minPlayoutsPerThread;
     if(!std::isnan(cap) && cap < (double)0x3fffFFFF) {
       capThreads = std::max(1, (int)floor(cap));
     }
@@ -679,6 +756,20 @@ void Search::runWholeSearch(
   double actualSearchStartTime = timer.getSeconds();
   performTaskWithThreads(&searchLoop, capThreads);
 
+#ifdef KATAHEX
+  //The workers have joined, so all playouts are accounted for.
+  lastSearchNumPlayouts = numPlayoutsShared.load(std::memory_order_relaxed);
+  if(lastSearchNumPlayouts == 0 && initialRootOutput != NULL) {
+    //A capped search may never visit the root. A focus-only search can already
+    //have refreshed its output without backing up a single root visit.
+    SearchThread thread(0,*this);
+    const bool isRoot = true;
+    maybeRecomputeExistingNNOutput(thread,*rootNode,isRoot);
+    transferOldNNOutputs(thread);
+    if(rootNode->getNNOutput() != initialRootOutput)
+      recomputeNodeStats(*rootNode,thread,0,isRoot);
+  }
+#else
   //If the search did not actually do anything, we need to still make sure to update the root node if it needs
   //such an update (since root params may differ from tree params).
   if(rootNode != NULL && rootNode->nodeAge.load(std::memory_order_acquire) != searchNodeAge) {
@@ -704,23 +795,28 @@ void Search::runWholeSearch(
 
   //Relaxed load is fine since numPlayoutsShared should be synchronized already due to the joins
   lastSearchNumPlayouts = numPlayoutsShared.load(std::memory_order_relaxed);
+#endif
 
   //No search threads are running any more, so focus structs replaced during the search can be freed.
   cleanUpOldRootFocus();
   effectiveSearchTimeCarriedOver += timer.getSeconds() - actualSearchStartTime;
 }
 
+#ifndef KATAHEX
 //If we're being asked to search from a position where the game is over, this is fine. Just keep going, the boardhistory
 //should reasonably tolerate just continuing. We do NOT want to clear history because we could inadvertently make a move
 //that an external ruleset COULD think violated superko.
+#endif
 void Search::beginSearch(bool pondering) {
   if(rootBoard.x_size > nnXLen || rootBoard.y_size > nnYLen)
     throw StringError("Search got from NNEval nnXLen = " + Global::intToString(nnXLen) +
                       " nnYLen = " + Global::intToString(nnYLen) + " but was asked to search board with larger x or y size");
 
+#ifndef KATAHEX
   //Invariant: every setter that installs or rebuilds rootHistory or changes params/nnEvaluator
   //re-stamps this flag, so it should always be consistent by the time a search begins.
   testAssert(rootHistory.modes == resolveHistoryModes(searchParams, nnEvaluator));
+#endif
 
   rootBoard.checkConsistency();
 
@@ -746,6 +842,7 @@ void Search::beginSearch(bool pondering) {
     //old probabilities without a lot of new search, so clearing ensures a better distribution.
     if(searchParams.avoidRepeatedPatternUtility != 0 || externalPatternBonusTable != nullptr)
       clearSearch();
+#ifndef KATAHEX
     //If we have a human SL net and the parameters are different for the different sides, clear the search.
     if(humanEvaluator != NULL) {
       if((searchParams.humanSLPlaExploreProbWeightless != searchParams.humanSLOppExploreProbWeightless) ||
@@ -754,24 +851,35 @@ void Search::beginSearch(bool pondering) {
          (searchParams.humanSLPlaExploreProbWeightful != searchParams.humanSLRootExploreProbWeightful))
         clearSearch();
     }
+#endif
   }
   plaThatSearchIsForLastSearch = plaThatSearchIsFor;
   //cout << "BEGINSEARCH " << PlayerIO::playerToString(rootPla) << " " << PlayerIO::playerToString(plaThatSearchIsFor) << endl;
 
+#ifndef KATAHEX
   applyVisitCapsForSearch();
 
+#endif
   clearOldNNOutputs();
+#ifndef KATAHEX
   computeRootValues();
+#endif
 
   //Prepare value bias table if we need it
+#ifdef KATAHEX
+  if(searchParams.subtreeValueBiasFactor != 0 && subtreeValueBiasTable == NULL)
+#else
   if(searchParams.subtreeValueBiasFactor != 0 && subtreeValueBiasTable == NULL && !(searchParams.antiMirror && mirroringPla != C_EMPTY))
+#endif
     subtreeValueBiasTable = new SubtreeValueBiasTable(searchParams.subtreeValueBiasTableNumShards);
 
+#ifndef KATAHEX
   //Prepare eval cache if we need it
   if(searchParams.useEvalCache && searchParams.useGraphSearch && evalCache == nullptr && mirroringPla == C_EMPTY) {
     evalCache = std::make_shared<EvalCacheTable>(searchParams.subtreeValueBiasTableNumShards);
   }
 
+#endif
   //Refresh pattern bonuses if needed
   if(patternBonusTable != NULL) {
     delete patternBonusTable;
@@ -791,12 +899,19 @@ void Search::beginSearch(bool pondering) {
       rootNode->patternBonusHash = Hash128();
   }
 
+#ifdef KATAHEX
+  for(int loc = 0; loc < Board::MAX_ARR_SIZE; loc++)
+    rootSymRepresentativeLoc[loc] = loc;
+#endif
   if(searchParams.rootSymmetryPruning) {
-    const std::vector<int>& avoidMoveUntilByLoc = rootPla == P_BLACK ? avoidMoveUntilByLocBlack : avoidMoveUntilByLocWhite;
-    if(rootPruneOnlySymmetries.size() > 0)
-      SymmetryHelpers::markDuplicateMoveLocs(rootBoard,rootHistory,&rootPruneOnlySymmetries,avoidMoveUntilByLoc,rootSymDupLoc,rootSymmetries);
-    else
-      SymmetryHelpers::markDuplicateMoveLocs(rootBoard,rootHistory,NULL,avoidMoveUntilByLoc,rootSymDupLoc,rootSymmetries);
+    const auto& avoid = rootPla == P_BLACK ? avoidMoveUntilByLocBlack : avoidMoveUntilByLocWhite;
+    const auto& oppAvoid = rootPla == P_BLACK ? avoidMoveUntilByLocWhite : avoidMoveUntilByLocBlack;
+#ifdef KATAHEX
+    SymmetryHelpers::markDuplicateMoveLocs(rootBoard,rootHistory,avoid,oppAvoid,rootSymDupLoc,rootSymRepresentativeLoc,rootSymmetries);
+#else
+    const auto* onlySymmetries = rootPruneOnlySymmetries.empty() ? nullptr : &rootPruneOnlySymmetries;
+    SymmetryHelpers::markDuplicateMoveLocs(rootBoard,rootHistory,onlySymmetries,avoid,oppAvoid,rootSymDupLoc,rootSymmetries);
+#endif
   }
   else {
     //Just in case, don't leave the values undefined.
@@ -805,10 +920,13 @@ void Search::beginSearch(bool pondering) {
     rootSymmetries.push_back(0);
   }
 
+#ifndef KATAHEX
   computeRootSymRepresentativeLocs();
 
+#endif
   SearchThread dummyThread(-1, *this);
 
+#ifndef KATAHEX
   //If we're using graph search, we recompute the graph hash from scratch at the start of search.
   if(searchParams.useGraphSearch)
     rootGraphHash = GraphHash::getGraphHashFromScratch(rootHistory, rootPla, searchParams.graphSearchRepBound, searchParams.drawEquivalentWinsForWhite);
@@ -826,13 +944,19 @@ void Search::beginSearch(bool pondering) {
   else
     evalCacheParamsHash = Hash128();
 
+#endif
   if(rootNode == NULL) {
     //Avoid storing the root node in the nodeTable, guarantee that it never is part of a cycle, allocate it directly.
     //Also force that it is non-terminal.
+#ifdef KATAHEX
+    const Hash128 graphHash = searchParams.useGraphSearch ? rootHistory.getGraphHash(rootBoard,rootPla) : Hash128();
+    rootNode = new SearchNode(rootPla, true, createMutexIdxForNode(dummyThread), graphHash);
+#else
     const bool forceNonTerminal = rootHistory.isGameFinished; // Make sure the root isn't considered terminal if game would be finished.
     rootNode = new SearchNode(rootPla, forceNonTerminal, createMutexIdxForNode(dummyThread), rootGraphHash);
     if(searchParams.useEvalCache && searchParams.useGraphSearch && evalCache != nullptr && mirroringPla == C_EMPTY)
       rootNode->evalCacheEntry = evalCache->find(getEvalCacheKey(rootNode->graphHash));
+#endif
   }
   else {
     //If the root node has any existing children, then prune things down if there are moves that should not be allowed at the root.
@@ -846,7 +970,6 @@ void Search::beginSearch(bool pondering) {
       //However nothing else should be running at this time and the search hasn't actually started yet, so this is okay.
       //Also we can't be affecting the tree since the root node isn't in the table and can't be transposed to.
       int numGoodChildren = 0;
-      vector<SearchNode*> filteredNodes;
       {
         int i = 0;
         for(; i<childrenCapacity; i++) {
@@ -867,10 +990,8 @@ void Search::beginSearch(bool pondering) {
             children[numGoodChildren].setMoveLoc(moveLoc);
             numGoodChildren++;
           }
-          else {
+          else
             anyFiltered = true;
-            filteredNodes.push_back(child);
-          }
         }
         for(; i<childrenCapacity; i++) {
           SearchNode* child = children[i].getIfAllocated();
@@ -909,7 +1030,11 @@ void Search::beginSearch(bool pondering) {
 
     //Recursively update all stats in the tree if we have dynamic score values
     //And also to clear out lastResponseBiasDeltaSum and lastResponseBiasWeight
+#ifdef KATAHEX
+    if(searchParams.subtreeValueBiasFactor != 0 || patternBonusTable != NULL) {
+#else
     if(searchParams.dynamicScoreUtilityFactor != 0 || searchParams.subtreeValueBiasFactor != 0 || patternBonusTable != NULL) {
+#endif
       recursivelyRecomputeStats(node);
       if(anyFiltered) {
         //Recursive stats recomputation resulted in us marking all nodes we have. Anything filtered is old now, delete it.
@@ -939,8 +1064,11 @@ uint32_t Search::createMutexIdxForNode(SearchThread& thread) const {
   return thread.rand.nextUInt() & (mutexPool->getNumMutexes()-1);
 }
 
+#ifndef KATAHEX
 //Based on sha256 of "search.cpp FORCE_NON_TERMINAL_HASH"
 static const Hash128 FORCE_NON_TERMINAL_HASH = Hash128(0xd4c31800cb8809e2ULL,0xf75f9d2083f2ffcaULL);
+
+#endif
 
 //Must be called AFTER making the bestChildMoveLoc in the thread board and hist.
 SearchNode* Search::allocateOrFindNode(SearchThread& thread, Player nextPla, Loc bestChildMoveLoc, bool forceNonTerminal, Hash128 graphHash) {
@@ -949,8 +1077,10 @@ SearchNode* Search::allocateOrFindNode(SearchThread& thread, Player nextPla, Loc
   Hash128 childHash;
   if(searchParams.useGraphSearch) {
     childHash = graphHash;
+#ifndef KATAHEX
     if(forceNonTerminal)
       childHash ^= FORCE_NON_TERMINAL_HASH;
+#endif
   }
   else {
     childHash = thread.board.pos_hash ^ Hash128(thread.rand.nextUInt64(),thread.rand.nextUInt64());
@@ -981,6 +1111,21 @@ SearchNode* Search::allocateOrFindNode(SearchThread& thread, Player nextPla, Loc
       //if the node is accessed concurrently by other nodes through the table, we need to make sure these parameters are fully
       //fully-formed before we make the node accessible to anyone.
 
+#ifdef KATAHEX
+      bool useBias = searchParams.subtreeValueBiasFactor != 0 && subtreeValueBiasTable != NULL &&
+                     thread.history.moveHistory.size() >= 2 && bestChildMoveLoc != Board::PASS_LOC;
+      if(useBias || patternBonusTable != NULL) {
+        Board parent = thread.board;
+        parent.undoMoveAssumeLegal(bestChildMoveLoc);
+        if(useBias) {
+          Loc prevMoveLoc = thread.history.moveHistory[thread.history.moveHistory.size()-2].loc;
+          if(prevMoveLoc != Board::NULL_LOC)
+            child->subtreeValueBiasTableEntry = subtreeValueBiasTable->get(getOpp(nextPla),prevMoveLoc,bestChildMoveLoc,parent);
+        }
+        if(patternBonusTable != NULL)
+          child->patternBonusHash = patternBonusTable->getHash(getOpp(nextPla),bestChildMoveLoc,parent);
+      }
+#else
       if(searchParams.subtreeValueBiasFactor != 0 && subtreeValueBiasTable != NULL) {
         //TODO can we make subtree value bias not depend on prev move loc?
         if(thread.history.moveHistory.size() >= 2) {
@@ -997,6 +1142,8 @@ SearchNode* Search::allocateOrFindNode(SearchThread& thread, Player nextPla, Loc
 
       if(patternBonusTable != NULL)
         child->patternBonusHash = patternBonusTable->getHash(getOpp(thread.pla), bestChildMoveLoc, thread.history.getRecentBoard(1));
+
+#endif
 
       //Insert into map! Use insertLoc as hint.
       nodeMap.insert(insertLoc, std::make_pair(childHash,child));
@@ -1127,8 +1274,10 @@ void Search::recursivelyRecomputeStats(SearchNode& n) {
       double weightSum = node->stats.weightSum.load(std::memory_order_acquire);
       double winLossValueAvg = node->stats.winLossValueAvg.load(std::memory_order_acquire);
       double noResultValueAvg = node->stats.noResultValueAvg.load(std::memory_order_acquire);
+#ifndef KATAHEX
       double scoreMeanAvg = node->stats.scoreMeanAvg.load(std::memory_order_acquire);
       double scoreMeanSqAvg = node->stats.scoreMeanSqAvg.load(std::memory_order_acquire);
+#endif
 
       //It's possible that this node has 0 weight in the case where it's the root node
       //and has 0 visits because we began a search and then stopped it before any playouts happened.
@@ -1139,8 +1288,12 @@ void Search::recursivelyRecomputeStats(SearchNode& n) {
       }
       else {
         double resultUtility = getResultUtility(winLossValueAvg, noResultValueAvg);
+#ifdef KATAHEX
+        double newUtilityAvg = resultUtility;
+#else
         double scoreUtility = getScoreUtility(scoreMeanAvg, scoreMeanSqAvg);
         double newUtilityAvg = resultUtility + scoreUtility;
+#endif
         //Apply the same subtree value bias that addLeafValue gives a leaf evaluated by the net, using the table entry's
         //current value as recomputeNodeStats does for internal nodes. Terminal leaves have no net eval and get no bias.
         if(searchParams.subtreeValueBiasFactor != 0 && node->subtreeValueBiasTableEntry != nullptr && node->getNNOutput() != nullptr) {
@@ -1175,6 +1328,7 @@ void Search::recursivelyRecomputeStats(SearchNode& n) {
     delete dummyThreads[threadIdx];
 }
 
+#ifndef KATAHEX
 void Search::recursivelyRecordEvalCache(SearchNode& n) {
   std::function<void(SearchNode*,int)> f = [&](const SearchNode* node, int threadIdx) {
     (void)threadIdx;
@@ -1267,31 +1421,40 @@ void Search::computeRootValues() {
   }
 }
 
+#endif
 
 bool Search::runSinglePlayout(SearchThread& thread, double upperBoundVisitsLeft) {
   //Store this value, used for futile-visit pruning this thread's root children selections.
   thread.upperBoundVisitsLeft = upperBoundVisitsLeft;
 
+#ifndef KATAHEX
   //Prep this value, playoutDescend will set it to false if the playout shouldn't count
   thread.shouldCountPlayout = true;
-
+#endif
   bool finishedPlayout = playoutDescend(thread,*rootNode,true);
-  (void)finishedPlayout;
 
   //Restore thread state back to the root state
   thread.pla = rootPla;
   thread.board = rootBoard;
   thread.history = rootHistory;
+#ifndef KATAHEX
   thread.graphHash = rootGraphHash;
+#endif
   thread.graphPath.clear();
 
+#ifdef KATAHEX
+  return finishedPlayout;
+#else
+  (void)finishedPlayout;
   return thread.shouldCountPlayout;
+#endif
 }
 
 bool Search::playoutDescend(
   SearchThread& thread, SearchNode& node,
   bool isRoot
 ) {
+#ifndef KATAHEX
   //Hit terminal node, finish
   //forceNonTerminal marks special nodes where we cannot end the game, and is set IF they would normally be finished.
   //This includes the root if the root would be game-ended, since if we are searching a position
@@ -1299,10 +1462,24 @@ bool Search::playoutDescend(
   //the case where we are conservativePass and the game would be ended. For friendlyPassOk rules, it may include deeper nodes.
   //Note that we also carefully clear the search when a pass from the root would be terminal, so nodes should never need to switch
   //status after tree reuse in the latter case.
+#endif
   if(thread.history.isGameFinished && !node.forceNonTerminal) {
     //Avoid running "too fast", by making sure that a leaf evaluation takes roughly the same time as a genuine nn eval
     //This stops a thread from building a silly number of visits to distort MCTS statistics while other threads are stuck on the GPU.
+#ifdef KATAHEX
+    if(searchParams.finishGameSearchDelayMicroseconds > 0) {
+      uint64_t usToDelay = thread.rand.nextUInt64(searchParams.finishGameSearchDelayMicroseconds * 2);
+      std::this_thread::sleep_for(std::chrono::microseconds(usToDelay));
+    }
+#endif
     nnEvaluator->waitForNextNNEvalIfAny();
+#ifdef KATAHEX
+    double winLossValue = thread.history.winner == C_WHITE ? 1.0 : thread.history.winner == C_BLACK ? -1.0 : 0.0;
+    double noResultValue = thread.history.winner == C_EMPTY ? 1.0 : 0.0;
+    double weight = searchParams.useUncertainty ? searchParams.uncertaintyMaxWeight : 1.0;
+    addLeafValue(node, winLossValue, noResultValue, weight, true, false);
+    return true;
+#else
     if(thread.history.isNoResult) {
       double winLossValue = 0.0;
       double noResultValue = 1.0;
@@ -1323,6 +1500,7 @@ bool Search::playoutDescend(
       addLeafValue(node, winLossValue, noResultValue, scoreMean, scoreMeanSq, lead, weight, true, false);
       return true;
     }
+#endif
   }
 
   SearchNodeState nodeState = node.state.load(std::memory_order_acquire);
@@ -1333,7 +1511,9 @@ bool Search::playoutDescend(
       //Leave the node as unevaluated - only the thread that first actually set the nnOutput into the node
       //gets to update the state, to avoid races where we update the state while the node stats aren't updated yet.
       if(!suc) {
+#ifndef KATAHEX
         thread.shouldCountPlayout = false;
+#endif
         return false;
       }
     }
@@ -1342,7 +1522,9 @@ bool Search::playoutDescend(
     if(!suc) {
       //Presumably someone else got there first.
       //Just give up on this playout and try again from the start.
+#ifndef KATAHEX
       thread.shouldCountPlayout = false;
+#endif
       return false;
     }
     else {
@@ -1354,7 +1536,9 @@ bool Search::playoutDescend(
   }
   else if(nodeState == SearchNode::STATE_EVALUATING) {
     //Just give up on this playout and try again from the start.
+#ifndef KATAHEX
     thread.shouldCountPlayout = false;
+#endif
     return false;
   }
 
@@ -1377,6 +1561,7 @@ bool Search::playoutDescend(
     //Could also be true if we have an illegal move due to graph search and we had a cycle and superko interaction, or a true collision
     //on an older path that results in bad transposition between positions that don't transpose.
     if(bestChildIdx >= 0 && !thread.history.isLegal(thread.board,bestChildMoveLoc,thread.pla)) {
+#ifndef KATAHEX
       {
         NNOutput* nnOutput = node.getNNOutput();
         assert(nnOutput != NULL);
@@ -1391,6 +1576,7 @@ bool Search::playoutDescend(
         }
       }
 
+#endif
       bool isReInit = true;
       initNodeNNOutput(thread,node,isRoot,true,isReInit);
 
@@ -1405,19 +1591,39 @@ bool Search::playoutDescend(
           ostringstream out;
           thread.history.printBasicInfo(out,thread.board);
           thread.history.printDebugInfo(out,thread.board);
+#ifndef KATAHEX
           out << bestChildIdx << endl;
+#endif
           out << Location::toString(bestChildMoveLoc,thread.board) << endl;
+#ifndef KATAHEX
           nnOutput->debugPrint(out,thread.board);
           debugPrintChildrenSummary(out,node,nnOutput);
+#endif
           logger->write(out.str());
         }
       }
 
+#ifdef KATAHEX
+      // Reinit did not count a visit. Retry selection with the refreshed policy.
+      nodeState = node.state.load(std::memory_order_acquire);
+      selectBestChildToDescend(thread,node,nodeState,numChildrenFound,bestChildIdx,bestChildMoveLoc,countEdgeVisit,isRoot);
+      if(bestChildIdx >= numChildrenFound) {
+        // A concurrent replacement can still carry the illegal move.
+        if(!thread.history.isLegal(thread.board,bestChildMoveLoc,thread.pla))
+          return false;
+      }
+      else if(bestChildIdx >= 0) {
+        if(countEdgeVisit)
+          node.getChildren(nodeState)[bestChildIdx].addEdgeVisits(1);
+        return countEdgeVisit;
+      }
+#else
       //Give up on this playout now that we've forced the nn output to be consistent legality of this path.
       //Return TRUE though, so that the parent path we traversed increments its edge visits.
       //We want the search to continue as best it can, so we increment visits so search will still make progress
       //even if this keeps happening in some really bad transposition or something.
       return true;
+#endif
     }
 
     if(bestChildIdx <= -1) {
@@ -1444,6 +1650,12 @@ bool Search::playoutDescend(
       assert(childrenCapacity > bestChildIdx);
       (void)childrenCapacity;
 
+#ifdef KATAHEX
+      thread.history.makeBoardMoveAssumeLegal(thread.board,bestChildMoveLoc,thread.pla);
+      thread.pla = getOpp(thread.pla);
+      const Hash128 graphHash = searchParams.useGraphSearch ? thread.history.getGraphHash(thread.board,thread.pla) : Hash128();
+      child = allocateOrFindNode(thread,thread.pla,bestChildMoveLoc,false,graphHash);
+#else
       //We can only test this before we make the move, so do it now.
       const bool canForceNonTerminalDueToFriendlyPass =
         bestChildMoveLoc == Board::PASS_LOC &&
@@ -1464,6 +1676,7 @@ bool Search::playoutDescend(
         canForceNonTerminalDueToFriendlyPass
       );
       child = allocateOrFindNode(thread, thread.pla, bestChildMoveLoc, forceNonTerminal, thread.graphHash);
+#endif
       child->virtualLosses.fetch_add(1,std::memory_order_release);
 
       {
@@ -1482,7 +1695,9 @@ bool Search::playoutDescend(
           //Even if the node was newly allocated, no need to delete the node, it will get cleaned up next time we mark and sweep the node table later.
           //Clean up virtual losses in case the node is a transposition and is being used.
           child->virtualLosses.fetch_add(-1,std::memory_order_release);
+#ifndef KATAHEX
           thread.shouldCountPlayout = false;
+#endif
           return false;
         }
       }
@@ -1514,12 +1729,17 @@ bool Search::playoutDescend(
       }
 
       //Make the move!
+#ifdef KATAHEX
+      thread.history.makeBoardMoveAssumeLegal(thread.board,bestChildMoveLoc,thread.pla);
+      thread.pla = getOpp(thread.pla);
+#else
       thread.history.makeBoardMoveAssumeLegal(thread.board,bestChildMoveLoc,thread.pla,rootKoHashTable);
       thread.pla = getOpp(thread.pla);
       if(searchParams.useGraphSearch)
         thread.graphHash = GraphHash::getGraphHash(
           thread.graphHash, thread.history, thread.pla, searchParams.graphSearchRepBound, searchParams.drawEquivalentWinsForWhite
         );
+#endif
     }
 
     break;

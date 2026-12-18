@@ -97,6 +97,12 @@ vector<string> HomeData::getDefaultFilesDirs() {
   if(count >= 0 && count < bufSize-1) {
     string exePath(result,count);
     const gfs::path path(gfs::u8path(exePath));
+#ifdef KATAHEX
+    // Published game executables live in native/<runtime> below the config directory.
+    const gfs::path nativeDir = path.parent_path().parent_path();
+    if(nativeDir.filename() == "native")
+      ret.push_back(nativeDir.parent_path().u8string());
+#endif
     string exeDir = path.parent_path().u8string();
     ret.push_back(exeDir);
   }

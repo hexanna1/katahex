@@ -6,6 +6,7 @@
 #include "../neuralnet/nninterface.h"
 #include "../neuralnet/metalbackend.h"
 #include "../core/test.h"
+#include "../../games/neuralnet/native/benty-graph.h"
 
 #include <katagocoreml/KataGoConverter.hpp>
 #include <ghc/filesystem.hpp>
@@ -208,14 +209,14 @@ SWGlobalPoolingResidualBlockDesc globalPoolingResidualBlockDescToSwift(const Glo
 }
 
 // Forward declaration for mutual recursion
-swift::Array<BlockDescriptor> residualBlocksToSwift(const vector<pair<int, unique_ptr_void>>& blocks);
+swift::Array<BlockDescriptor> residualBlocksToSwift(const vector<pair<int, unique_ptr_void>>& blocks, int nnWidth);
 
 /// Convert a nested bottleneck residual block description from C++ to Swift
-SWNestedBottleneckResidualBlockDesc nestedBottleneckResidualBlockDescToSwift(const NestedBottleneckResidualBlockDesc* desc) {
+SWNestedBottleneckResidualBlockDesc nestedBottleneckResidualBlockDescToSwift(const NestedBottleneckResidualBlockDesc* desc, int nnWidth) {
   SWBatchNormLayerDesc preBN = batchNormLayerDescToSwift(&desc->preBN);
   ActivationKind preActivationKind = activationLayerDescToSwift(&desc->preActivation);
   SWConvLayerDesc preConv = convLayerDescToSwift(&desc->preConv);
-  auto swBlocks = residualBlocksToSwift(desc->blocks);
+  auto swBlocks = residualBlocksToSwift(desc->blocks, nnWidth);
   SWBatchNormLayerDesc postBN = batchNormLayerDescToSwift(&desc->postBN);
   ActivationKind postActivationKind = activationLayerDescToSwift(&desc->postActivation);
   SWConvLayerDesc postConv = convLayerDescToSwift(&desc->postConv);
@@ -239,7 +240,7 @@ SWTransformerRMSNormDesc transformerRMSNormDescToSwift(const TransformerRMSNormD
 }
 
 /// Convert a transformer attention block description from C++ to Swift
-SWTransformerAttentionBlockDesc transformerAttentionBlockDescToSwift(const TransformerAttentionDesc* desc) {
+SWTransformerAttentionBlockDesc transformerAttentionBlockDescToSwift(const TransformerAttentionDesc* desc, int nnWidth) {
   SWTransformerRMSNormDesc preLN = transformerRMSNormDescToSwift(&desc->preLN);
   SWMatMulLayerDesc qProj = matMulLayerDescToSwift(&desc->qProj);
   SWMatMulLayerDesc kProj = matMulLayerDescToSwift(&desc->kProj);
@@ -247,7 +248,7 @@ SWTransformerAttentionBlockDesc transformerAttentionBlockDescToSwift(const Trans
   SWMatMulLayerDesc outProj = matMulLayerDescToSwift(&desc->outProj);
   float* ropeFreqs = desc->ropeFreqs.empty() ? nullptr : (float*)desc->ropeFreqs.data();
 
-  return createSWTransformerAttentionBlockDesc(
+  auto descriptor = createSWTransformerAttentionBlockDesc(
     desc->numHeads,
     desc->numKVHeads,
     desc->qHeadDim,
@@ -263,6 +264,21 @@ SWTransformerAttentionBlockDesc transformerAttentionBlockDescToSwift(const Trans
     desc->ropeNumPairs,
     ropeFreqs,
     desc->ropeTheta);
+#ifdef KATAHEX_NATIVE
+  if(desc->graphAttention) {
+    // The attention bias is quadratic in playable points for every layer.
+    // Larger boards use their own handle and never need this allocation.
+    for(int tensorLen = 7; tensorLen <= nnWidth; tensorLen += 6) {
+      const auto& geometry = BentYGraph::geometry(tensorLen);
+      vector<int32_t> points(geometry.points.begin(), geometry.points.end());
+      auto bias = desc->computeGraphBias(tensorLen);
+      addSWTransformerGraphGeometry(descriptor, tensorLen, (int32_t)points.size(), points.data(), bias.data());
+    }
+  }
+#else
+  (void)nnWidth;
+#endif
+  return descriptor;
 }
 
 /// Convert a transformer FFN block description from C++ to Swift
@@ -288,7 +304,7 @@ SWTransformerFFNBlockDesc transformerFFNBlockDescToSwift(const TransformerFFNDes
 }
 
 /// Convert residual blocks from C++ to Swift
-swift::Array<BlockDescriptor> residualBlocksToSwift(const vector<pair<int, unique_ptr_void>>& blocks) {
+swift::Array<BlockDescriptor> residualBlocksToSwift(const vector<pair<int, unique_ptr_void>>& blocks, int nnWidth) {
   auto builder = createBlockDescriptorBuilder();
 
   for(size_t i = 0; i < blocks.size(); i++) {
@@ -298,10 +314,10 @@ swift::Array<BlockDescriptor> residualBlocksToSwift(const vector<pair<int, uniqu
       BlockDescriptor descriptor = globalPoolingResidualBlockDescToSwift((GlobalPoolingResidualBlockDesc*)blockDesc);
       builder.enque(descriptor);
     } else if(blocks[i].first == NESTED_BOTTLENECK_BLOCK_KIND) {
-      BlockDescriptor descriptor = nestedBottleneckResidualBlockDescToSwift((NestedBottleneckResidualBlockDesc*)blockDesc);
+      BlockDescriptor descriptor = nestedBottleneckResidualBlockDescToSwift((NestedBottleneckResidualBlockDesc*)blockDesc, nnWidth);
       builder.enque(descriptor);
     } else if(blocks[i].first == TRANSFORMER_ATTENTION_BLOCK_KIND) {
-      BlockDescriptor descriptor = transformerAttentionBlockDescToSwift((TransformerAttentionDesc*)blockDesc);
+      BlockDescriptor descriptor = transformerAttentionBlockDescToSwift((TransformerAttentionDesc*)blockDesc, nnWidth);
       builder.enque(descriptor);
     } else if(blocks[i].first == TRANSFORMER_FFN_BLOCK_KIND) {
       BlockDescriptor descriptor = transformerFFNBlockDescToSwift((TransformerFFNDesc*)blockDesc);
@@ -351,11 +367,11 @@ SWRMSNormLayerDesc rmsNormLayerDescToSwift(const RMSNormLayerDesc* desc) {
     beta);
 }
 
-SWTrunkDesc trunkDescToSwift(const TrunkDesc* trunk) {
+SWTrunkDesc trunkDescToSwift(const TrunkDesc* trunk, int nnWidth) {
   SWConvLayerDesc initialConv = convLayerDescToSwift(&trunk->initialConv);
   SWMatMulLayerDesc initialMatMul = matMulLayerDescToSwift(&trunk->initialMatMul);
   auto sgfMetadataEncoder = sGFMetadataEncoderDescToSwift(&trunk->sgfMetadataEncoder);
-  auto swBlocks = residualBlocksToSwift(trunk->blocks);
+  auto swBlocks = residualBlocksToSwift(trunk->blocks, nnWidth);
   SWBatchNormLayerDesc trunkTipBN = batchNormLayerDescToSwift(&trunk->trunkTipBN);
   SWRMSNormLayerDesc trunkTipRMSNorm = rmsNormLayerDescToSwift(&trunk->trunkTipRMSNorm);
   ActivationKind trunkTipActivation = activationLayerDescToSwift(&trunk->trunkTipActivation);
@@ -437,7 +453,7 @@ SWValueHeadDesc valueHeadDescToSwift(const ValueHeadDesc* valueHead) {
 }
 
 /// Convert a model description from C++ to Swift
-SWModelDesc modelDescToSwift(const ModelDesc* modelDesc) {
+SWModelDesc modelDescToSwift(const ModelDesc* modelDesc, int nnWidth) {
   return createSWModelDesc(
     modelDesc->modelVersion,
     swift::String(modelDesc->name),
@@ -448,7 +464,7 @@ SWModelDesc modelDescToSwift(const ModelDesc* modelDesc) {
     modelDesc->numScoreValueChannels,
     modelDesc->numOwnershipChannels,
     modelDesc->numPolicyChannels,
-    trunkDescToSwift(&modelDesc->trunk),
+    trunkDescToSwift(&modelDesc->trunk, nnWidth),
     policyHeadDescToSwift(&modelDesc->policyHead),
     valueHeadDescToSwift(&modelDesc->valueHead));
 }
@@ -499,7 +515,7 @@ metalContext(createMetalComputeContext(nnX, nnY, useFP16Mode != enabled_t::False
   this->useFP16Mode = useFP16Mode;
   this->nnXLen = nnX;
   this->nnYLen = nnY;
-  this->padBatch = true;
+  this->padBatch = false;
 }
 
 ComputeContext::~ComputeContext() {
@@ -523,15 +539,8 @@ ComputeContext* NeuralNet::createComputeContext(
   const LoadedModel* loadedModel,
   ConfigParser& cfg) {
 
-  // Only ANE-only configurations may free the engine's in-memory weights: the
-  // GPU/MPSGraph path reads them via modelDescToSwift, so freeing is unsafe
-  // unless no GPU handle can ever be built from this model.
-  // INVARIANT: gpuIdxs must be the complete (deduplicated) set of device indices
-  // that will ever be passed as gpuIdxForThisThread to createComputeHandle for
-  // this context. aneOnly==true frees the in-memory weights, so if any thread
-  // later used a GPU (MPSGraph) index not represented here, it would read freed
-  // weights. KataGo derives both from the same gpuIdxByServerThread list, so the
-  // invariant holds today; preserve it if that wiring ever changes.
+  // This list describes a single context. The tensor bridge can create other
+  // contexts for different devices from the same loaded model.
   bool aneOnly = !gpuIdxs.empty();
   for(int idx : gpuIdxs) {
     if(idx != METAL_MUX_ANE) { aneOnly = false; break; }
@@ -540,10 +549,15 @@ ComputeContext* NeuralNet::createComputeContext(
   (void)homeDataDirOverride;
   (void)loadedModel;
 
-  ComputeContext* context = new ComputeContext(nnXLen, nnYLen, useFP16Mode);
+  auto context = std::make_unique<ComputeContext>(nnXLen, nnYLen, useFP16Mode);
   context->aneOnly = aneOnly;
+#ifdef KATAHEX_NATIVE
+  context->metalContext.setPackY(cfg.contains("packY") && cfg.getBool("packY"));
+  context->metalContext.setPackYavalath(cfg.contains("packYavalath") && cfg.getBool("packYavalath"));
+#else
   context->padBatch = metalPadsBatch(cfg);
-  return context;
+#endif
+  return context.release();
 }
 
 void NeuralNet::freeComputeContext(ComputeContext* computeContext) {
@@ -570,18 +584,8 @@ static swift::Optional<KataGoSwift::CoreMLComputeHandle> convertAndCreateCoreMLO
   bool useFP16 = (context->useFP16Mode != enabled_t::False);
   bool optimizeMask = requireExactNNLen;
 
-  // On a confirmed ANE-only run, free the engine's in-memory ModelDesc weight
-  // arrays. This function converts from loadedModel->modelPath (disk),
-  // so the in-memory weights are not read here; the GPU/MPSGraph path (which
-  // DOES read them via modelDescToSwift) is never built when aneOnly is true.
-  // The whole ComputeHandle ctor runs under computeHandleMutex, so this is not
-  // racy; releaseWeights() clears only weight vectors, leaving the scalar dims
-  // read by the ComputeHandle ctor / InputBuffers valid.
-  if(context->aneOnly) {
-    const_cast<LoadedModel*>(loadedModel)->modelDesc.releaseWeights();
-  }
-
-  // Convert model to CoreML format in temp directory
+  // Keep the shared model's weights alive. Other handles can create a GPU
+  // graph later, including on the first request that needs a fallback.
   string coremlModelPath = CoreMLConversion::convertModelToTemp(
     loadedModel->modelPath,
     nnXLen,
@@ -652,7 +656,7 @@ static bool trunkHasTransformerBlocks(const vector<pair<int, unique_ptr_void>>& 
 }
 
 // Helper function to create MPSGraph-only handle for all non-ANE modes
-static swift::Optional<KataGoSwift::MPSGraphModelHandle> createMPSGraphHandleIfNeeded(
+static swift::Optional<ComputeHandle::GraphHandle> createMPSGraphHandleIfNeeded(
   ComputeContext* context,
   const LoadedModel* loadedModel,
   bool requireExactNNLen,
@@ -664,12 +668,11 @@ static swift::Optional<KataGoSwift::MPSGraphModelHandle> createMPSGraphHandleIfN
 
   // Skip if this is an ANE thread - CoreML-only handle will be created instead
   if(gpuIdx == METAL_MUX_ANE) {
-    return swift::Optional<KataGoSwift::MPSGraphModelHandle>::none();
+    return swift::Optional<ComputeHandle::GraphHandle>::none();
   }
 
-  cerr << "Metal backend " << serverThreadIdx << ": Using the GPU (MPSGraph)" << endl;
-
-  SWModelDesc swModelDesc = MetalProcess::modelDescToSwift(&loadedModel->modelDesc);
+  SWModelDesc swModelDesc = MetalProcess::modelDescToSwift(
+    &loadedModel->modelDesc, context->metalContext.getNnXLen());
   return createMPSGraphOnlyHandle(
     swModelDesc,
     serverThreadIdx,
@@ -761,12 +764,6 @@ ComputeHandle* NeuralNet::createComputeHandle(
       "Metal", "its attention scores, with " + std::to_string(maxHeads) + " heads over every pair of board positions,",
       maxBatchSize, (int64_t)maxHeads * numPositions * numPositions, maxElements);
   }
-  // Mechanically enforce the aneOnly invariant documented in createComputeContext:
-  // an aneOnly context may have freed the model's in-memory weights, so building a
-  // GPU/MPSGraph handle (which reads them via modelDescToSwift) would read freed
-  // data. This can only trip if a caller changes a thread's device after context
-  // creation (violating the createComputeContext contract) - fail loudly here
-  // rather than corrupt silently.
   if(context->aneOnly && gpuIdx != METAL_MUX_ANE) {
     throw StringError(
       "Metal backend: server thread " + std::to_string(serverThreadIdx) +
@@ -788,6 +785,13 @@ void NeuralNet::freeComputeHandle(ComputeHandle* handle) {
   delete handle;
 }
 
+#ifdef KATAHEX_NATIVE
+bool evaluateMetalTensor(ComputeHandle* handle, int n, const float* spatial, const float* global, float* output) {
+  return handle->mpsGraphOnlyHandle &&
+    handle->mpsGraphOnlyHandle.get().evaluateTensor(spatial,global,output,n);
+}
+
+#endif
 bool NeuralNet::isUsingFP16(const ComputeHandle* handle) {
   return handle->useFP16;
 }
@@ -1236,8 +1240,7 @@ void MetalProcess::getMetalOutput(
       inputBuffers->ownershipResults,
       batchSize);
   } else if(gpuHandle->mpsGraphOnlyHandle) {
-    // GPU mode: Use MPSGraph (GPU)
-    // Run at a constant number of rows and throw the extra ones away, see getBatchPolicy. The
+    // When padding is enabled, run a fixed batch and discard the extra rows. The
     // padding rows copy row 0 rather than keeping whatever an earlier call left there (or zeros on
     // the first call): an all-zero row has an empty mask, which the mask-weighted pooling divides by.
     // The MPSGraph path reads its mask from the first spatial input channel, so the separate mask
@@ -1254,7 +1257,7 @@ void MetalProcess::getMetalOutput(
         inputBuffers->userInputMetaBuffer, inputBuffers->userInputMetaBuffer + inputBuffers->singleInputMetaElts,
         inputBuffers->userInputMetaBuffer + inputBuffers->singleInputMetaElts * row);
     }
-    gpuHandle->mpsGraphOnlyHandle.get().apply(
+    bool ok = gpuHandle->mpsGraphOnlyHandle.get().apply(
       inputBuffers->userInputBuffer,
       inputBuffers->userInputGlobalBuffer,
       inputBuffers->userInputMetaBuffer,
@@ -1264,6 +1267,8 @@ void MetalProcess::getMetalOutput(
       inputBuffers->scoreValuesResults,
       inputBuffers->ownershipResults,
       runBatchSize);
+    if(!ok)
+      throw runtime_error("Metal backend: MPSGraph inference failed");
   } else {
     throw runtime_error("Metal backend: No valid compute handle available");
   }

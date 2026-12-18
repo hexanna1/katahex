@@ -1,4 +1,5 @@
 #include "../neuralnet/desc.h"
+#include "../../games/neuralnet/native/benty-graph.h"
 
 #include <cmath>
 #include <cstdint>
@@ -1189,11 +1190,12 @@ void TransformerRMSNormDesc::releaseWeights() {
 
 TransformerAttentionDesc::TransformerAttentionDesc()
   : numHeads(0), numKVHeads(0), qHeadDim(0), vHeadDim(0),
-    useRope(false), learnableRope(false),
+    useRope(false), learnableRope(false), graphAttention(false),
     ropeNumKVHeads(0), ropeNumPairs(0), ropeTheta(0.0f)
 {}
 
-TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloats) {
+TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloats, bool isGraphAttention)
+  : graphAttention(isGraphAttention) {
   in >> name;
   if(in.fail())
     throw StringError(name + ": transformer attention block failed to parse name");
@@ -1230,6 +1232,10 @@ TransformerAttentionDesc::TransformerAttentionDesc(istream& in, bool binaryFloat
   kProj = MatMulLayerDesc(in, binaryFloats);
   vProj = MatMulLayerDesc(in, binaryFloats);
   outProj = MatMulLayerDesc(in, binaryFloats);
+  if(graphAttention) {
+    graphBiasInput = MatMulLayerDesc(in, binaryFloats);
+    graphBiasOutput = MatMulLayerDesc(in, binaryFloats);
+  }
 
   if(qProj.outChannels != numHeads * qHeadDim)
     throw StringError(name + Global::strprintf(": qProj.outChannels (%d) != numHeads*qHeadDim (%d)", qProj.outChannels, numHeads * qHeadDim));
@@ -1302,11 +1308,14 @@ TransformerAttentionDesc& TransformerAttentionDesc::operator=(TransformerAttenti
   vHeadDim = other.vHeadDim;
   useRope = other.useRope;
   learnableRope = other.learnableRope;
+  graphAttention = other.graphAttention;
   preLN = std::move(other.preLN);
   qProj = std::move(other.qProj);
   kProj = std::move(other.kProj);
   vProj = std::move(other.vProj);
   outProj = std::move(other.outProj);
+  graphBiasInput = std::move(other.graphBiasInput);
+  graphBiasOutput = std::move(other.graphBiasOutput);
   ropeNumKVHeads = other.ropeNumKVHeads;
   ropeNumPairs = other.ropeNumPairs;
   ropeFreqs = std::move(other.ropeFreqs);
@@ -1321,6 +1330,7 @@ int64_t TransformerAttentionDesc::getNumParameters() const {
     kProj.getNumParameters() +
     vProj.getNumParameters() +
     outProj.getNumParameters() +
+    graphBiasInput.getNumParameters() + graphBiasOutput.getNumParameters() +
     (int64_t)ropeFreqs.size();  // learnable RoPE frequencies, empty for fixed/no RoPE
 }
 
@@ -1330,7 +1340,54 @@ void TransformerAttentionDesc::releaseWeights() {
   kProj.releaseWeights();
   vProj.releaseWeights();
   outProj.releaseWeights();
+  graphBiasInput.releaseWeights();
+  graphBiasOutput.releaseWeights();
   std::vector<float>().swap(ropeFreqs);
+}
+
+std::vector<float> TransformerAttentionDesc::computeGraphBias(int tensorLen) const {
+  const auto& geometry = BentYGraph::geometry(tensorLen);
+  const size_t pairs = geometry.featureIndices.size();
+  const size_t groups = geometry.features.size();
+  const int hidden = graphBiasInput.outChannels;
+  std::vector<float> groupBias(numHeads*groups);
+  std::vector<float> encoded(hidden);
+  for(size_t group = 0; group < groups; group++) {
+    for(int channel = 0; channel < hidden; channel++) {
+      float value = 0.0f;
+      for(int feature = 0; feature < 10; feature++)
+        value += geometry.features[group][feature] * graphBiasInput.weights.at(feature*hidden+channel);
+      encoded[channel] = value/(1.0f+std::exp(-value));
+    }
+    for(int head = 0; head < numHeads; head++) {
+      float value = 0.0f;
+      for(int channel = 0; channel < hidden; channel++)
+        value += encoded[channel] * graphBiasOutput.weights.at(channel*numHeads+head);
+      groupBias[head*groups+group] = value;
+    }
+  }
+  std::vector<float> result(numHeads*pairs);
+  for(int head = 0; head < numHeads; head++)
+    for(size_t pair = 0; pair < pairs; pair++)
+      result[head*pairs+pair] = groupBias[head*groups+geometry.featureIndices[pair]];
+  return result;
+}
+
+// Dense attention uses canvas indices. Mixed Bent-Y batches are evaluated on a
+// separate square canvas per geometry, so a padding-only parent needs no table.
+std::vector<float> TransformerAttentionDesc::computeDenseGraphBias(int x, int y) const {
+  if(!graphAttention || x != y || x < 7 || (x-1) % 6 != 0)
+    return {};
+  const auto& points = BentYGraph::geometry(x).points;
+  const auto compact = computeGraphBias(x);
+  const size_t count = points.size();
+  const size_t area = x*y;
+  std::vector<float> bias(numHeads*area*area);
+  for(int h = 0; h < numHeads; h++)
+    for(size_t q = 0; q < count; q++)
+      for(size_t k = 0; k < count; k++)
+        bias[(h*area+points[q])*area+points[k]] = compact[(h*count+q)*count+k];
+  return bias;
 }
 
 void TransformerAttentionDesc::computeRopeCosSin(int nnXLen, int nnYLen, int paddedNNXYLen, std::vector<float>& cosTable, std::vector<float>& sinTable) const {
@@ -1556,8 +1613,8 @@ static void parseResidualBlockStack(
 
       blocks.emplace_back(NESTED_BOTTLENECK_BLOCK_KIND, std::move(descPtr));
     }
-    else if(kind == "transformer_attention_block") {
-      unique_ptr_void descPtr = make_unique_void(new TransformerAttentionDesc(in, binaryFloats));
+    else if(kind == "transformer_attention_block" || kind == "transformer_graph_attention_block") {
+      unique_ptr_void descPtr = make_unique_void(new TransformerAttentionDesc(in, binaryFloats, kind == "transformer_graph_attention_block"));
       TransformerAttentionDesc& desc = *((TransformerAttentionDesc*)descPtr.get());
 
       if(desc.qProj.inChannels != trunkNumChannels)
@@ -2780,6 +2837,16 @@ int ModelDesc::maxAttentionHeads() const {
     [](const TransformerFFNDesc*) noexcept {}
   );
   return h;
+}
+
+bool ModelDesc::hasGraphAttention() const {
+  bool found = false;
+  iterTransformerBlocksRecursive(
+    trunk.blocks,
+    [&found](const TransformerAttentionDesc* desc) noexcept { found |= desc->graphAttention; },
+    [](const TransformerFFNDesc*) noexcept {}
+  );
+  return found;
 }
 
 void ModelDesc::checkMaxBatchSizeFits(

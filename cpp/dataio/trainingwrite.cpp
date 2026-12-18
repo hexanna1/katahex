@@ -2,11 +2,16 @@
 
 #include "../core/fileutils.h"
 #include "../core/test.h"
+#ifdef KATAHEX
+#include "../neuralnet/native/tensor.h"
+#else
 #include "../neuralnet/modelversion.h"
 #include "../main.h"
+#endif
 
 using namespace std;
 
+#ifndef KATAHEX
 ValueTargets::ValueTargets()
   :win(0),
    loss(0),
@@ -307,6 +312,7 @@ TrainingWriteBuffers::~TrainingWriteBuffers()
   delete[] binaryInputNCHWUnpacked;
 }
 
+#endif
 void TrainingWriteBuffers::clear() {
   curRows = 0;
 }
@@ -334,19 +340,9 @@ static void packBits(const float* binaryFloats, int len, uint8_t* bits) {
   }
 }
 
-static void zeroPolicyTarget(int policySize, int16_t* target) {
-  for(int pos = 0; pos<policySize; pos++)
-    target[pos] = 0;
-}
-
-static void uniformPolicyTarget(int policySize, int16_t* target) {
-  for(int pos = 0; pos<policySize; pos++)
-    target[pos] = 1;
-}
-
 //Copy playouts into target, expanding out the sparse representation into a full plane.
 static void fillPolicyTarget(const vector<PolicyTargetMove>& policyTargetMoves, int policySize, int dataXLen, int dataYLen, int boardXSize, int16_t* target) {
-  zeroPolicyTarget(policySize,target);
+  std::fill_n(target,policySize,0);
   size_t size = policyTargetMoves.size();
   for(size_t i = 0; i<size; i++) {
     const PolicyTargetMove& move = policyTargetMoves[i];
@@ -356,6 +352,49 @@ static void fillPolicyTarget(const vector<PolicyTargetMove>& policyTargetMoves, 
   }
 }
 
+static void fillRowMetadata(
+  float* rowGlobal, Rand& rand, Hash128 gameHash, bool changedModel, int numNeuralNetsBehindLatest,
+  int turnIdx, bool hitTurnLimit, const BoardHistory& startHist, int mode, const BoardHistory& hist,
+  Player nextPlayer, const NNRawStats& nnRawStats, int64_t unreducedNumVisits
+) {
+  // Draw only until the first omitted move, then zero the rest of the history mask.
+  bool useHistory = true;
+  for(int i = 0; i<5; i++) {
+    useHistory = useHistory && rand.nextDouble() < 0.98;
+    rowGlobal[36+i] = useHistory ? 1.0f : 0.0f;
+  }
+
+  //Fill in hash of game
+  rowGlobal[41] = (float)(gameHash.hash0 & 0x3FFFFF);
+  rowGlobal[42] = (float)((gameHash.hash0 >> 22) & 0x3FFFFF);
+  rowGlobal[43] = (float)((gameHash.hash0 >> 44) & 0xFFFFF);
+  rowGlobal[44] = (float)(gameHash.hash1 & 0x3FFFFF);
+  rowGlobal[45] = (float)((gameHash.hash1 >> 22) & 0x3FFFFF);
+  rowGlobal[46] = (float)((gameHash.hash1 >> 44) & 0xFFFFF);
+
+  //Earlier neural net metadata
+  rowGlobal[49] = changedModel ? 1.0f : 0.0f;
+  rowGlobal[50] = (float)numNeuralNetsBehindLatest;
+
+  //Some misc metadata
+  rowGlobal[51] = (float)turnIdx;
+  rowGlobal[52] = hitTurnLimit ? 1.0f : 0.0f;
+  rowGlobal[53] = (float)startHist.moveHistory.size();
+
+  //Metadata about how the game was initialized
+  rowGlobal[55] = (float)mode;
+  rowGlobal[56] = (float)hist.initialTurnNumber;
+
+  //Some stats
+  rowGlobal[57] = (float)(nextPlayer == P_WHITE ? nnRawStats.whiteWinLoss : -nnRawStats.whiteWinLoss);
+
+  rowGlobal[59] = (float)nnRawStats.policyEntropy;
+
+  //Original number of visits
+  rowGlobal[60] = (float)unreducedNumVisits;
+}
+
+#ifndef KATAHEX
 //Clamps a value to integer in [-120,120] to pack down to 8 bits.
 //Randomizes to make sure the expectation is exactly correct.
 static int8_t clampToRadius120(float x, Rand& rand) {
@@ -409,16 +448,33 @@ static void fillQValueTarget(const vector<QValueTargetMove>& whiteQValueTargets,
   }
 }
 
-static void fillValueTDTargets(const vector<ValueTargets>& whiteValueTargetsByTurn, int idx, Player nextPlayer, double nowFactor, float* buf) {
+#endif
+
+static void fillPolicyTargets(
+  const vector<PolicyTargetMove>* current, const vector<PolicyTargetMove>* next,
+  int policySize, int xLen, int yLen, int boardXSize, int16_t* rowPolicy, float* rowGlobal
+) {
+  auto fill = [&](const vector<PolicyTargetMove>* moves, int16_t* target, float& weight) {
+    if(moves != nullptr)
+      fillPolicyTarget(*moves,policySize,xLen,yLen,boardXSize,target);
+    else
+      std::fill_n(target,policySize,1);
+    weight = moves != nullptr ? 1.0f : 0.0f;
+  };
+  fill(current,rowPolicy,rowGlobal[26]);
+  fill(next,rowPolicy+policySize,rowGlobal[28]);
+}
+
+static void fillValueTDTargets(const ValueTargets* whiteValues, int numValues, Player nextPlayer, double nowFactor, float* buf) {
   double winValue = 0.0;
   double lossValue = 0.0;
   double noResultValue = 0.0;
-  double score = 0.0;
 
+  double score = 0.0;
   double weightLeft = 1.0;
-  for(int i = idx; i<whiteValueTargetsByTurn.size(); i++) {
+  for(int i = 0; i<numValues; i++) {
     double weightNow;
-    if(i == whiteValueTargetsByTurn.size() - 1) {
+    if(i == numValues - 1) {
       weightNow = weightLeft;
       weightLeft = 0.0;
     }
@@ -428,24 +484,58 @@ static void fillValueTDTargets(const vector<ValueTargets>& whiteValueTargetsByTu
     }
 
     //Training rows need things from the perspective of the player to move, so we flip as appropriate.
-    const ValueTargets& targets = whiteValueTargetsByTurn[i];
+    const ValueTargets& targets = whiteValues[i];
     winValue += weightNow * (nextPlayer == P_WHITE ? targets.win : targets.loss);
     lossValue += weightNow * (nextPlayer == P_WHITE ? targets.loss : targets.win);
     noResultValue += weightNow * targets.noResult;
+#ifndef KATAHEX
     score += weightNow * (nextPlayer == P_WHITE ? targets.score : -targets.score);
+#endif
   }
+#ifndef KATAHEX
   double scoreTargetCap = NNPos::MAX_BOARD_AREA + NNPos::EXTRA_SCORE_DISTR_RADIUS;
   if(score > scoreTargetCap)
     score = scoreTargetCap;
   if(score < -scoreTargetCap)
     score = -scoreTargetCap;
-
+#endif
   buf[0] = (float)winValue;
   buf[1] = (float)lossValue;
   buf[2] = (float)noResultValue;
   buf[3] = (float)score;
 }
 
+static void fillValueTargets(
+  const ValueTargets* whiteValues, int numValues, Player nextPlayer, int boardArea, float* rowGlobal
+) {
+  fillValueTDTargets(whiteValues,numValues,nextPlayer,0.0,rowGlobal);
+  fillValueTDTargets(whiteValues,numValues,nextPlayer,1.0/(1.0 + boardArea * 0.176), rowGlobal+4);
+  fillValueTDTargets(whiteValues,numValues,nextPlayer,1.0/(1.0 + boardArea * 0.056), rowGlobal+8);
+  fillValueTDTargets(whiteValues,numValues,nextPlayer,1.0/(1.0 + boardArea * 0.016), rowGlobal+12);
+  fillValueTDTargets(whiteValues,numValues,nextPlayer,1.0, rowGlobal+16);
+
+  // Expected time of arrival of win/loss variance, in turns.
+  double sum = 0.0;
+  for(int i = 1; i<numValues; i++) {
+    double prevWL = whiteValues[i-1].win - whiteValues[i-1].loss;
+    double nextWL = whiteValues[i].win - whiteValues[i].loss;
+    double variance = (nextWL - prevWL) * (nextWL - prevWL);
+    sum += i * variance;
+  }
+  rowGlobal[22] = (float)sum;
+}
+
+static int firstFileRows(int maxRowsPerFile, double firstFileMinRandProp, Rand& rand) {
+  if(firstFileMinRandProp < 0 || firstFileMinRandProp > 1)
+    throw StringError("TrainingDataWriter: firstFileMinRandProp not in [0,1]: " + Global::doubleToString(firstFileMinRandProp));
+  if(firstFileMinRandProp >= 1.0)
+    return maxRowsPerFile;
+  return maxRowsPerFile - (int)(maxRowsPerFile * (1.0-firstFileMinRandProp) * rand.nextDouble());
+}
+
+#ifdef KATAHEX
+#include "../../games/dataio/trainingwrite.inc"
+#else
 void TrainingWriteBuffers::addRow(
   const Board& board, const BoardHistory& hist, Player nextPlayer,
   const BoardHistory& startHist,
@@ -550,36 +640,13 @@ void TrainingWriteBuffers::addRow(
   const int policySize = NNPos::getPolicySize(dataXLen,dataYLen);
   int16_t* rowPolicy = policyTargetsNCMove.data + curRows * POLICY_TARGET_NUM_CHANNELS * policySize;
 
-  if(policyTarget0 != NULL) {
-    fillPolicyTarget(*policyTarget0, policySize, dataXLen, dataYLen, board.x_size, rowPolicy + 0 * policySize);
-    rowGlobal[26] = 1.0f;
-  }
-  else {
-    uniformPolicyTarget(policySize, rowPolicy + 0 * policySize);
-    rowGlobal[26] = 0.0f;
-  }
+  fillPolicyTargets(policyTarget0,policyTarget1,policySize,dataXLen,dataYLen,board.x_size,rowPolicy,rowGlobal);
 
-  if(policyTarget1 != NULL) {
-    fillPolicyTarget(*policyTarget1, policySize, dataXLen, dataYLen, board.x_size, rowPolicy + 1 * policySize);
-    rowGlobal[28] = 1.0f;
-  }
-  else {
-    uniformPolicyTarget(policySize, rowPolicy + 1 * policySize);
-    rowGlobal[28] = 0.0f;
-  }
-
-  //Fill td-like value targets
-  int boardArea = board.x_size * board.y_size;
   testAssert(whiteValueTargetsIdx >= 0 && whiteValueTargetsIdx < whiteValueTargets.size());
-  fillValueTDTargets(whiteValueTargets, whiteValueTargetsIdx, nextPlayer, 0.0, rowGlobal);
-  //These three constants used to be 'nicer' numbers 0.18, 0.06, 0.02, but we screwed up the functional form
-  //by omitting the "1.0 +" at the front (breaks scaling to small board sizes), so when we fixed this we also
-  //decreased the other numbers slightly to try to maximally limit the impact of the fix on the numerical values
-  //on the actual board sizes 9-19, since it would be costly to retest.
-  fillValueTDTargets(whiteValueTargets, whiteValueTargetsIdx, nextPlayer, 1.0/(1.0 + boardArea * 0.176), rowGlobal+4);
-  fillValueTDTargets(whiteValueTargets, whiteValueTargetsIdx, nextPlayer, 1.0/(1.0 + boardArea * 0.056), rowGlobal+8);
-  fillValueTDTargets(whiteValueTargets, whiteValueTargetsIdx, nextPlayer, 1.0/(1.0 + boardArea * 0.016), rowGlobal+12);
-  fillValueTDTargets(whiteValueTargets, whiteValueTargetsIdx, nextPlayer, 1.0, rowGlobal+16);
+  fillValueTargets(
+    whiteValueTargets.data()+whiteValueTargetsIdx,(int)whiteValueTargets.size()-whiteValueTargetsIdx,
+    nextPlayer,board.x_size * board.y_size,rowGlobal
+  );
 
   //Lead
   rowGlobal[21] = 0.0f;
@@ -601,21 +668,6 @@ void TrainingWriteBuffers::addRow(
     rowGlobal[29] = valueTargetWeight * leadTargetWeightFactor;
   }
 
-  //Expected time of arrival of winloss variance, in turns
-  {
-    double sum = 0.0;
-    for(int i = whiteValueTargetsIdx+1; i<whiteValueTargets.size(); i++) {
-      int turnsFromNow = i-whiteValueTargetsIdx;
-      const ValueTargets& prevTargets = whiteValueTargets[i-1];
-      const ValueTargets& targets = whiteValueTargets[i];
-      double prevWL = prevTargets.win - prevTargets.loss;
-      double nextWL = targets.win - targets.loss;
-      double variance = (nextWL - prevWL) * (nextWL - prevWL);
-      sum += turnsFromNow * variance;
-    }
-    rowGlobal[22] = (float)sum;
-  }
-
   //Unused
   rowGlobal[23] = 0.0f;
   rowGlobal[24] = (float)(1.0f - tdValueTargetWeight);
@@ -625,51 +677,14 @@ void TrainingWriteBuffers::addRow(
   // Value weight
   rowGlobal[35] = (float)(1.0f - valueTargetWeight);
 
-  //Fill in whether we should use history or not
-  bool useHist0 = rand.nextDouble() < 0.98;
-  bool useHist1 = useHist0 && rand.nextDouble() < 0.98;
-  bool useHist2 = useHist1 && rand.nextDouble() < 0.98;
-  bool useHist3 = useHist2 && rand.nextDouble() < 0.98;
-  bool useHist4 = useHist3 && rand.nextDouble() < 0.98;
-  rowGlobal[36] = useHist0 ? 1.0f : 0.0f;
-  rowGlobal[37] = useHist1 ? 1.0f : 0.0f;
-  rowGlobal[38] = useHist2 ? 1.0f : 0.0f;
-  rowGlobal[39] = useHist3 ? 1.0f : 0.0f;
-  rowGlobal[40] = useHist4 ? 1.0f : 0.0f;
-
-  //Fill in hash of game
-  rowGlobal[41] = (float)(gameHash.hash0 & 0x3FFFFF);
-  rowGlobal[42] = (float)((gameHash.hash0 >> 22) & 0x3FFFFF);
-  rowGlobal[43] = (float)((gameHash.hash0 >> 44) & 0xFFFFF);
-  rowGlobal[44] = (float)(gameHash.hash1 & 0x3FFFFF);
-  rowGlobal[45] = (float)((gameHash.hash1 >> 22) & 0x3FFFFF);
-  rowGlobal[46] = (float)((gameHash.hash1 >> 44) & 0xFFFFF);
-
-  //Various other data
+  fillRowMetadata(
+    rowGlobal,rand,gameHash,!changedNeuralNets.empty(),numNeuralNetsBehindLatest,
+    turnIdx,hitTurnLimit,startHist,mode,hist,nextPlayer,nnRawStats,unreducedNumVisits
+  );
   rowGlobal[47] = hist.currentSelfKomi(nextPlayer,drawEquivalentWinsForWhite);
   rowGlobal[48] = (hist.encorePhase == 2 || hist.rules.scoringRule == Rules::SCORING_AREA) ? 1.0f : 0.0f;
-
-  //Earlier neural net metadata
-  rowGlobal[49] = changedNeuralNets.size() > 0 ? 1.0f : 0.0f;
-  rowGlobal[50] = (float)numNeuralNetsBehindLatest;
-
-  //Some misc metadata
-  rowGlobal[51] = (float)turnIdx;
-  rowGlobal[52] = hitTurnLimit ? 1.0f : 0.0f;
-  rowGlobal[53] = (float)startHist.moveHistory.size();
   rowGlobal[54] = (float)numExtraBlack;
-
-  //Metadata about how the game was initialized
-  rowGlobal[55] = (float)mode;
-  rowGlobal[56] = (float)hist.initialTurnNumber;
-
-  //Some stats
-  rowGlobal[57] = (float)(nextPlayer == P_WHITE ? nnRawStats.whiteWinLoss : -nnRawStats.whiteWinLoss);
   rowGlobal[58] = (float)(nextPlayer == P_WHITE ? nnRawStats.whiteScoreMean : -nnRawStats.whiteScoreMean);
-  rowGlobal[59] = (float)nnRawStats.policyEntropy;
-
-  //Original number of visits
-  rowGlobal[60] = (float)unreducedNumVisits;
 
   //Bonus points
   if(!isSidePosition) {
@@ -865,6 +880,7 @@ void TrainingWriteBuffers::addRow(
   curRows++;
 }
 
+#endif
 void TrainingWriteBuffers::writeToZipFile(const string& fileName) {
   ZipFile zipFile(fileName);
 
@@ -888,6 +904,7 @@ void TrainingWriteBuffers::writeToZipFile(const string& fileName) {
   numBytes = valueTargetsNCHW.prepareHeaderWithNumRows(curRows);
   zipFile.writeBuffer("valueTargetsNCHW", valueTargetsNCHW.dataIncludingHeader, numBytes);
 
+#ifndef KATAHEX
   numBytes = qValueTargetsNCMove.prepareHeaderWithNumRows(curRows);
   zipFile.writeBuffer("qValueTargetsNCMove", qValueTargetsNCMove.dataIncludingHeader, numBytes);
 
@@ -896,10 +913,15 @@ void TrainingWriteBuffers::writeToZipFile(const string& fileName) {
     zipFile.writeBuffer("metadataInputNC", metadataInputNC.dataIncludingHeader, numBytes);
   }
 
+#endif
   zipFile.close();
 }
 
+#ifdef KATAHEX
+void TrainingWriteBuffers::writeToTextOstream(ostream& out) {
+#else
 void TrainingWriteBuffers::writeToTextOstream(ostream& out, bool maskBackendCode) {
+#endif
   int64_t len;
 
   auto printHeader = [&out](const char* dataIncludingHeader) {
@@ -948,9 +970,11 @@ void TrainingWriteBuffers::writeToTextOstream(ostream& out, bool maskBackendCode
   printHeader((const char*)globalTargetsNC.dataIncludingHeader);
   len = globalTargetsNC.getActualDataLen(curRows);
   for(int i = 0; i<len; i++) {
+#ifndef KATAHEX
     if(maskBackendCode && i % GLOBAL_TARGET_NUM_CHANNELS == 71)
       out << "*" << " ";
     else
+#endif
       out << globalTargetsNC.data[i] << " ";
     if((i+1) % (len/curRows) == 0) out << endl;
   }
@@ -975,6 +999,7 @@ void TrainingWriteBuffers::writeToTextOstream(ostream& out, bool maskBackendCode
     if((i+1) % (len/curRows) == 0) out << endl;
   }
   out << endl;
+#ifndef KATAHEX
 
   out << "qValueTargetsNCMove" << endl;
   qValueTargetsNCMove.prepareHeaderWithNumRows(curRows);
@@ -997,8 +1022,10 @@ void TrainingWriteBuffers::writeToTextOstream(ostream& out, bool maskBackendCode
     }
     out << endl;
   }
+#endif
 }
 
+#ifndef KATAHEX
 //-------------------------------------------------------------------------------------
 
 TrainingDataWriter::TrainingDataWriter(const string& outDir, int iVersion, int maxRowsPerFile, double firstFileMinRandProp, int dataXLen, int dataYLen, const string& randSeed)
@@ -1051,13 +1078,8 @@ TrainingDataWriter::TrainingDataWriter(const string& outDir, ostream* dbgOut, bo
     hasMetadataInput
   );
 
-  if(firstFileMinRandProp < 0 || firstFileMinRandProp > 1)
-    throw StringError("TrainingDataWriter: firstFileMinRandProp not in [0,1]: " + Global::doubleToString(firstFileMinRandProp));
   isFirstFile = true;
-  if(firstFileMinRandProp >= 1.0)
-    firstFileMaxRows = maxRowsPerFile;
-  else
-    firstFileMaxRows = maxRowsPerFile - (int)(maxRowsPerFile * (1.0-firstFileMinRandProp) * rand.nextDouble());
+  firstFileMaxRows = firstFileRows(maxRowsPerFile,firstFileMinRandProp,rand);
 }
 
 
@@ -1067,18 +1089,29 @@ TrainingDataWriter::~TrainingDataWriter()
   delete writeBuffers;
 }
 
+#endif
 bool TrainingDataWriter::isEmpty() const {
+#ifdef KATAHEX
+  return writeBuffers.curRows <= 0;
+#else
   return writeBuffers->curRows <= 0;
+#endif
 }
+#ifndef KATAHEX
 int64_t TrainingDataWriter::numRowsInBuffer() const {
   return writeBuffers->curRows;
 }
+#endif
 int64_t TrainingDataWriter::numRowsWritten() const {
   return rowCount.load(std::memory_order_relaxed);
 }
 
 void TrainingDataWriter::writeAndClearIfFull() {
+#ifdef KATAHEX
+  if(writeBuffers.curRows >= writeBuffers.maxRows || (isFirstFile && writeBuffers.curRows >= firstFileMaxRows)) {
+#else
   if(writeBuffers->curRows >= writeBuffers->maxRows || (isFirstFile && writeBuffers->curRows >= firstFileMaxRows)) {
+#endif
     flushIfNonempty();
   }
 }
@@ -1091,26 +1124,36 @@ void TrainingDataWriter::flushIfNonempty() {
 }
 
 bool TrainingDataWriter::flushIfNonempty(string& resultingFilename) {
-  if(writeBuffers->curRows <= 0)
+#ifdef KATAHEX
+  auto& buffers = writeBuffers;
+#else
+  auto& buffers = *writeBuffers;
+#endif
+  if(buffers.curRows <= 0)
     return false;
 
   isFirstFile = false;
 
   if(debugOut != NULL) {
-    writeBuffers->writeToTextOstream(*debugOut,debugMaskBackendCode);
-    writeBuffers->clear();
+#ifdef KATAHEX
+    buffers.writeToTextOstream(*debugOut);
+#else
+    buffers.writeToTextOstream(*debugOut,debugMaskBackendCode);
+#endif
+    buffers.clear();
     resultingFilename = "";
   }
   else {
     resultingFilename = outputDir + "/" + Global::uint64ToHexString(rand.nextUInt64()) + ".npz";
     string tmpFilename = resultingFilename + ".tmp";
-    writeBuffers->writeToZipFile(tmpFilename);
-    writeBuffers->clear();
+    buffers.writeToZipFile(tmpFilename);
+    buffers.clear();
     FileUtils::rename(tmpFilename,resultingFilename);
   }
   return true;
 }
 
+#ifndef KATAHEX
 void TrainingDataWriter::writeGame(const FinishedGameData& data) {
   int numMoves = (int)(data.endHist.moveHistory.size() - data.startHist.moveHistory.size());
   testAssert(numMoves >= 0);
@@ -1340,3 +1383,4 @@ void TrainingDataWriter::writeGame(const FinishedGameData& data) {
   }
 
 }
+#endif

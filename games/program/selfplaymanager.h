@@ -1,0 +1,1 @@
+../../cpp/program/selfplaymanager.h

@@ -1,0 +1,80 @@
+#ifndef PROGRAM_SETUP_H_
+#define PROGRAM_SETUP_H_
+
+#include "../core/config_parser.h"
+#include "../core/global.h"
+#include "../search/asyncbot.h"
+
+//Some bits of initialization and main function logic shared between various programs
+namespace Setup {
+
+  enum setup_for_t {
+    SETUP_FOR_GTP,
+    SETUP_FOR_MATCH,
+    SETUP_FOR_ANALYSIS,
+    SETUP_FOR_OTHER
+  };
+
+  struct NNBufferConfig {
+    int modelIdx;
+    int xLen;
+    int yLen;
+    bool requireExact;
+  };
+  NNBufferConfig loadNNBufferConfig(ConfigParser& cfg, int defaultXLen, int defaultYLen, bool defaultRequireExact, int modelIdx = 0);
+
+  NNEvaluator* initializeNNEvaluator(
+    const std::string& nnModelName,
+    const std::string& nnModelFile,
+    ConfigParser& cfg,
+    Logger& logger,
+    Rand& seedRand,
+    int expectedConcurrentEvals,
+    const NNBufferConfig& buffer,
+    setup_for_t setupFor
+  );
+
+  constexpr int MAX_BOT_PARAMS_FROM_CFG = 4096;
+
+  constexpr double DEFAULT_ANALYSIS_WIDE_ROOT_NOISE = 0.04;
+
+  // Update only the limits present in the config.
+  void loadSearchLimits(ConfigParser& cfg, const std::string& idxStr, SearchParams& params);
+
+  //Loads search parameters for bot from config, by bot idx.
+  //Fails if no parameters are found.
+  std::vector<SearchParams> loadParams(
+    ConfigParser& cfg,
+    setup_for_t setupFor
+  );
+  SearchParams loadSingleParams(
+    ConfigParser& cfg,
+    setup_for_t setupFor
+  );
+
+  Player parseReportAnalysisWinrates(
+    ConfigParser& cfg, Player defaultPerspective
+  );
+
+  BoardShape loadBoardShape(ConfigParser& cfg);
+
+  Rules loadSingleRules(
+    ConfigParser& cfg
+  );
+
+  //Returns true if the user's config specified the size, false if it did not. If false, does not set defaultBoardXSizeRet or defaultBoardYSizeRet.
+  bool loadDefaultBoardXYSize(
+    ConfigParser& cfg,
+    Logger& logger,
+    int& defaultBoardXSizeRet,
+    int& defaultBoardYSizeRet
+  );
+
+  //Get sets of options that are mutually exclusive. Intended for use in configParser
+  std::vector<std::pair<std::set<std::string>,std::set<std::string>>> getMutexKeySets();
+
+  //Load pattern bonus tables that avoid repeating moves that the user supplied in external sgfs
+  std::vector<std::unique_ptr<PatternBonusTable>> loadAvoidSgfPatternBonusTables(ConfigParser& cfg, Logger& logger);
+}
+
+#endif  // PROGRAM_SETUP_H_

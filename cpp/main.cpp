@@ -13,7 +13,7 @@
 #include <program/gitinfo.h>
 #endif
 
-#ifdef USE_ROCM_BACKEND
+#if defined(USE_ROCM_BACKEND) && !defined(KATAHEX)
 #include <hip/hip_version.h>
 #endif
 
@@ -31,6 +31,16 @@ static void printHelp(const vector<string>& args) {
     cout << "Usage: " << "./katago" << " SUBCOMMAND ";
   cout << endl;
 
+#ifdef KATAHEX
+  cout << R"%%(
+  gtp         Play or analyze through GTP
+  analysis    Analyze positions using JSON lines
+  batchrawnn  Evaluate batches of positions using JSON lines
+  match       Run matches between engines
+  selfplay    Generate training data
+  version     Print the engine version
+)%%";
+#else
   cout << R"%%(
 ---Common subcommands------------------
 
@@ -78,12 +88,17 @@ runselfplayinittests : Run some tests involving selfplay training init using a n
 runsekitrainwritetests : Run some tests involving seki train output
 
 )%%" << endl;
+#endif
 }
 
 static int handleSubcommand(const string& subcommand, const vector<string>& args) {
   vector<string> subArgs(args.begin()+1,args.end());
   if(subcommand == "analysis")
     return MainCmds::analysis(subArgs);
+#ifdef KATAHEX
+  else if(subcommand == "batchrawnn")
+    return MainCmds::batchrawnn(subArgs);
+#else
   else if(subcommand == "benchmark")
     return MainCmds::benchmark(subArgs);
   else if(subcommand == "benchmarknn")
@@ -96,14 +111,18 @@ static int handleSubcommand(const string& subcommand, const vector<string>& args
     return MainCmds::gatekeeper(subArgs);
   else if(subcommand == "genconfig")
     return MainCmds::genconfig(subArgs,args[0]);
+#endif
   else if(subcommand == "gtp")
     return MainCmds::gtp(subArgs);
+#ifndef KATAHEX
   else if(subcommand == "tuner")
     return MainCmds::tuner(subArgs);
+#endif
   else if(subcommand == "match")
     return MainCmds::match(subArgs);
   else if(subcommand == "selfplay")
     return MainCmds::selfplay(subArgs);
+#ifndef KATAHEX
   else if(subcommand == "testgpuerror")
     return MainCmds::testgpuerror(subArgs);
   else if(subcommand == "testbackendreference")
@@ -194,6 +213,7 @@ static int handleSubcommand(const string& subcommand, const vector<string>& args
     return MainCmds::printclockinfo(subArgs);
   else if(subcommand == "sandbox")
     return MainCmds::sandbox();
+#endif
   else if(subcommand == "version") {
     cout << Version::getKataGoVersionFullInfo() << std::flush;
     return 0;
@@ -248,9 +268,14 @@ string Version::getKataGoVersion() {
 }
 
 string Version::getKataGoVersionForHelp() {
+#ifdef KATAHEX
+  return "KataHex v" + getKataGoVersion();
+#else
   return string("KataGo v1.19.0");
+#endif
 }
 
+#ifndef KATAHEX
 int Version::parseVersionNumberForTrainingData(const string& version) {
   vector<string> pieces = Global::split(version,'.');
   int major, minor, patch;
@@ -288,13 +313,16 @@ int Version::getBackendCodeForTrainingData() {
   #error "No training data backend code for this backend, add one to Version::getBackendCodeForTrainingData"
 #endif
 }
+#endif
 
 string Version::getKataGoVersionFullInfo() {
   ostringstream out;
   out << Version::getKataGoVersionForHelp() << endl;
   out << "Git revision: " << Version::getGitRevision() << endl;
   out << "Compile Time: " << __DATE__ << " " << __TIME__ << endl;
-#if defined(USE_CUDA_BACKEND)
+#ifdef KATAHEX
+  out << "Using " KG_BACKEND " backend" << endl;
+#elif defined(USE_CUDA_BACKEND)
   out << "Using CUDA backend" << endl;
 #if defined(CUDA_TARGET_VERSION)
 #define STRINGIFY(x) #x
@@ -339,6 +367,7 @@ string Version::getGitRevision() {
   return string(GIT_REVISION);
 }
 
+#ifndef KATAHEX
 string Version::getGitRevisionWithBackend() {
   string s = string(GIT_REVISION);
 
@@ -361,3 +390,4 @@ string Version::getGitRevisionWithBackend() {
 #endif
   return s;
 }
+#endif

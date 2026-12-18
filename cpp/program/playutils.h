@@ -8,6 +8,7 @@
 //This is a grab-bag of various useful higher-level functions that select moves or evaluate the board in various ways.
 
 namespace PlayUtils {
+#ifndef KATAHEX
   //Use the given bot to play free handicap stones, modifying the board and hist in the process and setting the bot's position to it.
   //Does NOT switch the initial player of the board history to white
   void playExtraBlack(
@@ -41,9 +42,12 @@ namespace PlayUtils {
     const OtherGameProperties& otherGameProps
   );
 
+#endif
   Loc chooseRandomLegalMove(const Board& board, const BoardHistory& hist, Player pla, Rand& gameRand, Loc banMove);
+#ifndef KATAHEX
   int chooseRandomLegalMoves(const Board& board, const BoardHistory& hist, Player pla, Rand& gameRand, Loc* buf, int len);
 
+#endif
   Loc chooseRandomPolicyMove(
     const NNOutput* nnOutput,
     const Board& board,
@@ -61,10 +65,15 @@ namespace PlayUtils {
   );
   void initializeGameUsingPolicy(
     Search* botB, Search* botW, Board& board, BoardHistory& hist, Player& pla,
+#ifdef KATAHEX
+    Rand& gameRand, double avgPolicyInitMoveNum, double temperature
+#else
     Rand& gameRand, bool doEndGameIfAllPassAlive,
     double proportionOfBoardArea, double policyInitGammaShape, double temperature
+#endif
   );
 
+#ifndef KATAHEX
   float roundAndClipKomi(double unrounded, const Board& board);
 
   void adjustKomiToEven(
@@ -89,6 +98,10 @@ namespace PlayUtils {
     const OtherGameProperties& otherGameProps
   );
 
+#endif
+  // All recent turns must agree, including searches for the opponent.
+  bool shouldResign(Player pla, const std::vector<double>& winLossValues, double threshold, int consecutiveTurns);
+
   double getSearchFactor(
     double searchFactorWhenWinningThreshold,
     double searchFactorWhenWinning,
@@ -99,6 +112,7 @@ namespace PlayUtils {
 
   double getHackedLCBForWinrate(const Search* search, const AnalysisData& data, Player pla);
 
+#ifndef KATAHEX
   std::vector<double> computeOwnership(
     Search* bot,
     const Board& board,
@@ -168,6 +182,7 @@ namespace PlayUtils {
     bool printElo
   );
 
+#endif
   void printGenmoveLog(
     std::ostream& out,
     const Search* search,
@@ -175,10 +190,16 @@ namespace PlayUtils {
     Loc moveLoc,
     double timeTaken,
     Player perspective,
+#ifdef KATAHEX
+    bool logSearchInfoForChosenMove = false,
+    const PrintTreeOptions& treeOptions = PrintTreeOptions().maxDepth(1).maxChildrenToShow(10)
+#else
     bool logSearchInfoForChosenMove,
     const PrintTreeOptions& treeOptions
+#endif
   );
 
+#ifndef KATAHEX
   Rules genRandomRules(Rand& rand);
 
   Loc maybeCleanupBeforePass(
@@ -201,6 +222,7 @@ namespace PlayUtils {
   std::shared_ptr<NNOutput> getFullSymmetryNNOutput(
     const Board& board, const BoardHistory& hist, Player pla, bool includeOwnerMap, const SGFMetadata* sgfMeta, NNEvaluator* nnEval
   );
+#endif
 
 }
 

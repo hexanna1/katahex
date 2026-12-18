@@ -822,8 +822,7 @@ void Tests::runBoardSymmetryTests() {
     BoardHistory hist(board,pla,Rules::getTrompTaylorish(),0,BoardHistoryModes(false,false));
     bool isSymDupLoc[Board::MAX_ARR_SIZE];
     vector<int> validSymmetries;
-    vector<int> avoidMoves;
-    SymmetryHelpers::markDuplicateMoveLocs(board,hist,onlySymmetries,avoidMoves,isSymDupLoc,validSymmetries);
+    SymmetryHelpers::markDuplicateMoveLocs(board,hist,onlySymmetries,{},{},isSymDupLoc,validSymmetries);
     out << board << endl;
     printMarkedSymDupArea(board,isSymDupLoc,validSymmetries);
   };

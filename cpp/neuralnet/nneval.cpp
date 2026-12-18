@@ -1,5 +1,7 @@
 #include "../neuralnet/nneval.h"
+#ifndef KATAHEX
 #include "../neuralnet/modelversion.h"
+#endif
 #include "../core/test.h"
 
 #include <algorithm>
@@ -9,6 +11,21 @@ using namespace std;
 
 //-------------------------------------------------------------------------------------
 
+static void fillRandomPolicy(float* policyProbs, Rand& rand, int boardXSize, int boardYSize, int nnXLen, int nnYLen) {
+  std::fill(policyProbs,policyProbs+NNPos::MAX_NN_POLICY_SIZE,0.0f);
+  for(int y = 0; y<boardYSize; y++) {
+    for(int x = 0; x<boardXSize; x++) {
+      int pos = NNPos::xyToPos(x,y,nnXLen);
+      policyProbs[pos] = (float)rand.nextGaussian();
+    }
+  }
+  policyProbs[NNPos::locToPos(Board::PASS_LOC,boardXSize,nnXLen,nnYLen)] = (float)rand.nextGaussian();
+}
+
+#ifdef KATAHEX
+static double softPlus(double x);
+#include "../../games/neuralnet/nneval.inc"
+#else
 // GPU libraries do process-global setup the first time they see a model's shapes, such as filling
 // algorithm heuristic caches or compiling and caching kernels, and that setup is not always safe
 // to run from several threads at once (see gpuLibraryPlanningMutex in the CUDA/ROCm backend for a
@@ -69,29 +86,6 @@ class ComputeHandleStartupLatch {
 
 //-------------------------------------------------------------------------------------
 
-NNResultBuf::NNResultBuf()
-  : clientWaitingForResult(),
-    resultMutex(),
-    hasResult(false),
-    includeOwnerMap(false),
-    boardXSizeForServer(0),
-    boardYSizeForServer(0),
-    rowSpatialBuf(),
-    rowGlobalBuf(),
-    rowMetaBuf(),
-    hasRowMeta(false),
-    result(nullptr),
-    errorLogLockout(false),
-    // If no symmetry is specified, it will use default or random based on config.
-    symmetry(NNInputs::SYMMETRY_NOTSPECIFIED),
-    policyOptimism(0.0)
-{}
-
-NNResultBuf::~NNResultBuf() {
-}
-
-//-------------------------------------------------------------------------------------
-
 NNServerBuf::NNServerBuf(const NNEvaluator& nnEval, const LoadedModel* model)
   :inputBuffers(NULL)
 {
@@ -108,10 +102,13 @@ NNServerBuf::~NNServerBuf() {
 
 //-------------------------------------------------------------------------------------
 
+#endif
 NNEvaluator::NNEvaluator(
   const string& mName,
   const string& mFileName,
+#ifndef KATAHEX
   const string& expectedSha256,
+#endif
   Logger* lg,
   int maxBatchSz,
   int xLen,
@@ -121,14 +118,23 @@ NNEvaluator::NNEvaluator(
   int nnCacheSizePowerOfTwo,
   int nnMutexPoolSizePowerofTwo,
   bool skipNeuralNet,
+#ifdef KATAHEX
+  const ConfigParser& cfg,
+  enabled_t useFP16Mode,
+#else
   const string& homeDataDirOverride,
   enabled_t useFP16Mode,
   int numThr,
+#endif
   const vector<int>& gpuIdxByServerThr,
   const string& rSeed,
   bool doRandomize,
   int defaultSymmetry,
+#ifdef KATAHEX
+  BoardShape boardShape
+#else
   ConfigParser& cfg
+#endif
 )
   :modelName(mName),
    modelFileName(mFileName),
@@ -137,33 +143,44 @@ NNEvaluator::NNEvaluator(
    requireExactNNLen(rExactNNLen),
    policySize(NNPos::getPolicySize(xLen,yLen)),
    inputsUseNHWC(iUseNHWC),
+#ifndef KATAHEX
    usingFP16Mode(useFP16Mode),
    numThreads(numThr),
+#endif
    gpuIdxByServerThread(gpuIdxByServerThr),
    randSeed(rSeed),
    debugSkipNeuralNet(skipNeuralNet),
-   warmupForTiming(false),
-   computeContext(NULL),
-   loadedModel(NULL),
-   nnCacheTable(NULL),
+   loadedModel(nullptr,NeuralNet::freeLoadedModel),
+   computeContext(nullptr,NeuralNet::freeComputeContext),
+   nnCacheTable(),
    logger(lg),
+#ifndef KATAHEX
    internalModelName(),
    modelVersion(-1),
    inputsVersion(-1),
    numInputMetaChannels(0),
    postProcessParams(),
+#endif
    numServerThreadsEverSpawned(0),
    serverThreads(),
    maxBatchSize(maxBatchSz),
+#ifdef KATAHEX
+   currentDoRandomize(doRandomize),
+   currentDefaultSymmetry(defaultSymmetry),
+   queryQueue(),
+#else
    numEffectiveDevices(NeuralNet::getNumEffectiveDevices(cfg, gpuIdxByServerThr)),
+#endif
    m_numRowsProcessed(0),
    m_numBatchesProcessed(0),
-   m_numCacheHits(0),
    bufferMutex(),
-   isKilled(false),
    numServerThreadsStartingUp(0),
    mainThreadWaitingForSpawn(),
    numOngoingEvals(0),
+#ifdef KATAHEX
+   completedBatches(0),
+   waitingForFinish()
+#else
    numWaitingEvals(0),
    numEvalsToAwaken(0),
    waitingForFinish(),
@@ -172,6 +189,7 @@ NNEvaluator::NNEvaluator(
    maxRowsToSendPerBatch(maxBatchSz),
    queryQueue(),
    handleStartupLatch()
+#endif
 {
   if(nnXLen > NNPos::MAX_BOARD_LEN)
     throw StringError("Maximum supported nnEval board size is " + Global::intToString(NNPos::MAX_BOARD_LEN));
@@ -179,8 +197,10 @@ NNEvaluator::NNEvaluator(
     throw StringError("Maximum supported nnEval board size is " + Global::intToString(NNPos::MAX_BOARD_LEN));
   if(maxBatchSize <= 0)
     throw StringError("maxBatchSize is negative: " + Global::intToString(maxBatchSize));
+#ifndef KATAHEX
   if(gpuIdxByServerThread.size() != numThreads)
     throw StringError("gpuIdxByServerThread.size() != numThreads");
+#endif
 
   if(logger != NULL) {
     logger->write(
@@ -190,30 +210,43 @@ NNEvaluator::NNEvaluator(
     );
   }
 
+#ifdef KATAHEX
+  queryQueue.reserve(maxBatchSize * 4 * gpuIdxByServerThread.size());
+  queryQueue.setReadOnly();
+#endif
+
   if(nnCacheSizePowerOfTwo >= 0)
-    nnCacheTable = new NNCacheTable(nnCacheSizePowerOfTwo, nnMutexPoolSizePowerofTwo);
+    nnCacheTable = std::make_unique<NNCacheTable>(nnCacheSizePowerOfTwo, nnMutexPoolSizePowerofTwo);
 
   if(!debugSkipNeuralNet) {
+#ifdef KATAHEX
+    loadedModel.reset(NeuralNet::loadModelFile(modelFileName));
+    computeContext.reset(NeuralNet::createComputeContext(
+      nnXLen,nnYLen,useFP16Mode,boardShape,cfg
+    ));
+#else
     vector<int> gpuIdxs = gpuIdxByServerThread;
     std::sort(gpuIdxs.begin(), gpuIdxs.end());
     auto last = std::unique(gpuIdxs.begin(), gpuIdxs.end());
     gpuIdxs.erase(last,gpuIdxs.end());
-    loadedModel = NeuralNet::loadModelFile(modelFileName,expectedSha256);
-    const ModelDesc& desc = NeuralNet::getModelDesc(loadedModel);
+    loadedModel.reset(NeuralNet::loadModelFile(modelFileName,expectedSha256));
+    const ModelDesc& desc = NeuralNet::getModelDesc(loadedModel.get());
     internalModelName = desc.name;
     modelVersion = desc.modelVersion;
     inputsVersion = NNModelVersion::getInputsVersion(modelVersion);
     numInputMetaChannels = desc.numInputMetaChannels;
-    computeContext = NeuralNet::createComputeContext(
+    computeContext.reset(NeuralNet::createComputeContext(
       gpuIdxs,logger,nnXLen,nnYLen,
       homeDataDirOverride,
-      usingFP16Mode,loadedModel,cfg
-    );
+      usingFP16Mode,loadedModel.get(),cfg
+    ));
     // Snapshot postProcessParams only after createComputeContext: backends may apply
     // config-dependent transforms to the model desc there (e.g. the ONNX backend's
     // scale8 workaround multiplies outputScaleMultiplier by 8).
     postProcessParams = desc.postProcessParams;
+#endif
   }
+#ifndef KATAHEX
   else {
     internalModelName = "random";
     modelVersion = NNModelVersion::defaultModelVersion;
@@ -224,20 +257,11 @@ NNEvaluator::NNEvaluator(
   queryQueue.reserve(maxBatchSize * 4 * gpuIdxByServerThread.size());
   // Starts readonly. Becomes writable once we spawn server threads
   queryQueue.setReadOnly();
+#endif
 }
 
 NNEvaluator::~NNEvaluator() {
   killServerThreads();
-
-  if(computeContext != NULL)
-    NeuralNet::freeComputeContext(computeContext);
-  computeContext = NULL;
-
-  if(loadedModel != NULL)
-    NeuralNet::freeLoadedModel(loadedModel);
-  loadedModel = NULL;
-
-  delete nnCacheTable;
 }
 
 string NNEvaluator::getModelName() const {
@@ -246,6 +270,7 @@ string NNEvaluator::getModelName() const {
 string NNEvaluator::getModelFileName() const {
   return modelFileName;
 }
+#ifndef KATAHEX
 string NNEvaluator::getInternalModelName() const {
   return internalModelName;
 }
@@ -300,9 +325,11 @@ Logger* NNEvaluator::getLogger() {
 bool NNEvaluator::isNeuralNetLess() const {
   return debugSkipNeuralNet;
 }
+#endif
 int NNEvaluator::getMaxBatchSize() const {
   return maxBatchSize;
 }
+#ifndef KATAHEX
 int NNEvaluator::getMaxRowsToSendPerBatch() const {
   return maxRowsToSendPerBatch.load(std::memory_order_acquire);
 }
@@ -336,6 +363,7 @@ std::set<int> NNEvaluator::getGpuIdxs() const {
   return gpuIdxs;
 }
 
+#endif
 int NNEvaluator::getNNXLen() const {
   return nnXLen;
 }
@@ -345,23 +373,24 @@ int NNEvaluator::getNNYLen() const {
 bool NNEvaluator::getRequireExactNNLen() const {
   return requireExactNNLen;
 }
+#ifndef KATAHEX
 int NNEvaluator::getModelVersion() const {
   return modelVersion;
 }
 double NNEvaluator::getTrunkSpatialConvDepth() const {
-  return NeuralNet::getModelDesc(loadedModel).getTrunkSpatialConvDepth();
+  return NeuralNet::getModelDesc(loadedModel.get()).getTrunkSpatialConvDepth();
 }
 
 int64_t NNEvaluator::getNumModelParameters() const {
-  return NeuralNet::getModelDesc(loadedModel).getNumParameters();
+  return NeuralNet::getModelDesc(loadedModel.get()).getNumParameters();
 }
 
 bool NNEvaluator::modelHasAnyTransformerBlocks() const {
-  return NeuralNet::getModelDesc(loadedModel).hasAnyTransformerBlocks();
+  return NeuralNet::getModelDesc(loadedModel.get()).hasAnyTransformerBlocks();
 }
 
 bool NNEvaluator::modelHasAnyNestedBottleneckBlocks() const {
-  return NeuralNet::getModelDesc(loadedModel).hasAnyNestedBottleneckBlocks();
+  return NeuralNet::getModelDesc(loadedModel.get()).hasAnyNestedBottleneckBlocks();
 }
 
 enabled_t NNEvaluator::getUsingFP16Mode() const {
@@ -373,15 +402,15 @@ bool NNEvaluator::supportsShorttermError() const {
 }
 
 bool NNEvaluator::modelPreferPassAliveUnderSuicideRules() const {
-  if(loadedModel == NULL)
+  if(!loadedModel)
     return false;
-  return NeuralNet::getModelDesc(loadedModel).preferPassAliveUnderSuicideRules;
+  return NeuralNet::getModelDesc(loadedModel.get()).preferPassAliveUnderSuicideRules;
 }
 
 bool NNEvaluator::modelPreferExcludeTerritoryAdjacentToAtari() const {
-  if(loadedModel == NULL)
+  if(!loadedModel)
     return false;
-  return NeuralNet::getModelDesc(loadedModel).preferExcludeTerritoryAdjacentToAtari;
+  return NeuralNet::getModelDesc(loadedModel.get()).preferExcludeTerritoryAdjacentToAtari;
 }
 
 bool NNEvaluator::getDoRandomize() const {
@@ -398,12 +427,14 @@ void NNEvaluator::setDefaultSymmetry(int s) {
 }
 
 Rules NNEvaluator::getSupportedRules(const Rules& desiredRules, bool& supported) const {
-  if(loadedModel == NULL) {
+  if(!loadedModel) {
     supported = true;
     return desiredRules;
   }
-  return NeuralNet::getModelDesc(loadedModel).getSupportedRules(desiredRules, supported);
+  return NeuralNet::getModelDesc(loadedModel.get()).getSupportedRules(desiredRules, supported);
 }
+
+#endif
 
 uint64_t NNEvaluator::numRowsProcessed() const {
   return m_numRowsProcessed.load(std::memory_order_relaxed);
@@ -432,7 +463,7 @@ void NNEvaluator::clearCache() {
     nnCacheTable->clear();
 }
 
-
+#ifndef KATAHEX
 bool NNEvaluator::isAnyThreadUsingFP16() const {
   lock_guard<std::mutex> lock(bufferMutex);
   for(const int& isUsingFP16: serverThreadsIsUsingFP16) {
@@ -488,30 +519,43 @@ void NNEvaluator::setWarmupForTiming(bool b) {
   warmupForTiming = b;
 }
 
+#endif
+
 void NNEvaluator::spawnServerThreads() {
   if(serverThreads.size() != 0)
     throw StringError("NNEvaluator::spawnServerThreads called when threads were already running!");
 
+#ifdef KATAHEX
+  const int numThreads = (int)gpuIdxByServerThread.size();
+  serverThreads.reserve(numThreads);
+#else
   {
     lock_guard<std::mutex> lock(bufferMutex);
     serverThreadsIsUsingFP16.resize(numThreads,0);
   }
 
+#endif
   queryQueue.unsetReadOnly();
 
+#ifndef KATAHEX
   // Fresh each spawn, since a respawn may be for different batch sizes or settings that need
   // their own one-time library setup.
   handleStartupLatch = std::make_unique<ComputeHandleStartupLatch>();
 
+#endif
   numServerThreadsStartingUp = numThreads;
   for(int i = 0; i<numThreads; i++) {
-    int gpuIdxForThisThread = gpuIdxByServerThread[i];
     string randSeedThisThread = randSeed + ":NNEvalServerThread:" + Global::intToString(numServerThreadsEverSpawned);
     numServerThreadsEverSpawned++;
+#ifdef KATAHEX
+    serverThreads.emplace_back(&NNEvaluator::serve,this,i,randSeedThisThread);
+#else
+    int gpuIdxForThisThread = gpuIdxByServerThread[i];
     std::thread* thread = new std::thread(
       &serveEvals,randSeedThisThread,this,gpuIdxForThisThread,i
     );
     serverThreads.push_back(thread);
+#endif
   }
 
   unique_lock<std::mutex> lock(bufferMutex);
@@ -519,6 +563,7 @@ void NNEvaluator::spawnServerThreads() {
     mainThreadWaitingForSpawn.wait(lock);
 }
 
+#ifndef KATAHEX
 void NNEvaluator::killServerThreads() {
   unique_lock<std::mutex> lock(bufferMutex);
   isKilled = true;
@@ -583,7 +628,7 @@ void NNEvaluator::fillRowBufs(
 }
 
 void NNEvaluator::maybeWarmupComputeHandle(ComputeHandle* gpuHandle, int serverThreadIdx) {
-  if(gpuHandle == NULL || debugSkipNeuralNet || loadedModel == NULL)
+  if(gpuHandle == NULL || debugSkipNeuralNet || !loadedModel)
     return;
 
   // The backend reports which warmup it needs (see NeuralNet::WarmupConfig). Every backend gets at
@@ -624,7 +669,7 @@ void NNEvaluator::maybeWarmupComputeHandle(ComputeHandle* gpuHandle, int serverT
   // SDPA) leniently, falling back to a custom kernel instead of failing hard. Restored when done.
   bool prevIsWarmup = NeuralNet::setIsWarmup(gpuHandle, true);
 
-  InputBuffers* inputBuffers = NeuralNet::createInputBuffers(loadedModel, maxBatchSize, nnXLen, nnYLen);
+  InputBuffers* inputBuffers = NeuralNet::createInputBuffers(loadedModel.get(), maxBatchSize, nnXLen, nnYLen);
 
   // Reusable per-row input; identical for every row since it's an empty board.
   std::vector<std::unique_ptr<NNResultBuf>> ownedBufs;
@@ -677,7 +722,7 @@ NNEvalBenchmarkResult NNEvaluator::benchmarkPureForward(
     throw StringError("benchmarkPureForward: numWarmups must be nonnegative");
   if(boardSizes.size() <= 0)
     throw StringError("benchmarkPureForward: no board sizes specified");
-  if(debugSkipNeuralNet || loadedModel == NULL || computeContext == NULL)
+  if(debugSkipNeuralNet || !loadedModel || !computeContext)
     throw StringError("benchmarkPureForward requires a real neural net model");
   if(serverThreads.size() > 0)
     throw StringError("benchmarkPureForward: server threads must not be spawned");
@@ -732,8 +777,8 @@ NNEvalBenchmarkResult NNEvaluator::benchmarkPureForward(
         // Same startup ordering as serve().
         ComputeHandleStartupLatch::Turn startupTurn(startupLatch);
         ComputeHandle* gpuHandle = NeuralNet::createComputeHandle(
-          computeContext,
-          loadedModel,
+          computeContext.get(),
+          loadedModel.get(),
           logger,
           maxBatchSize,
           requireExactNNLen,
@@ -748,7 +793,7 @@ NNEvalBenchmarkResult NNEvaluator::benchmarkPureForward(
           // Mirror serve(): one compute handle and one set of input buffers per server thread,
           // with the buffers allocated only after createComputeHandle has bound this thread to
           // its GPU (see serve() for why the order matters).
-          serverBuf = std::make_unique<NNServerBuf>(*this, loadedModel);
+          serverBuf = std::make_unique<NNServerBuf>(*this, loadedModel.get());
           maybeWarmupComputeHandle(gpuHandle, threadIdx);
           startupTurn.finish();
           {
@@ -862,20 +907,33 @@ NNEvalBenchmarkResult NNEvaluator::benchmarkPureForward(
   return result;
 }
 
+#endif
+
+#ifdef KATAHEX
+void NNEvaluator::serve(int serverThreadIdx, const string& seed) {
+  Rand rand(seed);
+  int gpuIdxForThisThread = gpuIdxByServerThread[serverThreadIdx];
+#else
 void NNEvaluator::serve(
   Rand& rand,
   int gpuIdxForThisThread,
   int serverThreadIdx
 ) {
+#endif
   int64_t numBatchesHandledThisThread = 0;
   int64_t numRowsHandledThisThread = 0;
 
   ComputeHandle* gpuHandle = NULL;
-  if(loadedModel != NULL) {
+  if(loadedModel) {
+#ifdef KATAHEX
+    gpuHandle = NeuralNet::createComputeHandle(
+      computeContext.get(),loadedModel.get(),logger,maxBatchSize,inputsUseNHWC,gpuIdxForThisThread,serverThreadIdx
+    );
+#else
     ComputeHandleStartupLatch::Turn startupTurn(*handleStartupLatch);
     gpuHandle = NeuralNet::createComputeHandle(
-      computeContext,
-      loadedModel,
+      computeContext.get(),
+      loadedModel.get(),
       logger,
       maxBatchSize,
       requireExactNNLen,
@@ -886,18 +944,23 @@ void NNEvaluator::serve(
 
     // Warm up lazily-compiled backend graphs before reporting this thread as started.
     maybeWarmupComputeHandle(gpuHandle, serverThreadIdx);
+#endif
   }
 
+#ifndef KATAHEX
   // Allocate input buffers only after createComputeHandle, which binds this thread to its GPU.
   // On the CUDA backend the pinned host allocation in the buffers initializes a context on the
   // thread's current device, so doing it before the GPU binding would leave a stray context
   // (and some wasted VRAM) on GPU 0 even when only other GPUs are configured.
-  NNServerBuf buf(*this, loadedModel);
+  NNServerBuf buf(*this, loadedModel.get());
 
+#endif
   {
     lock_guard<std::mutex> lock(bufferMutex);
+#ifndef KATAHEX
     testAssert(serverThreadIdx < serverThreadsIsUsingFP16.size());
     serverThreadsIsUsingFP16[serverThreadIdx] = gpuHandle == NULL ? 0 : NeuralNet::isUsingFP16(gpuHandle) ? 1 : 0;
+#endif
     numServerThreadsStartingUp--;
     if(numServerThreadsStartingUp <= 0)
       mainThreadWaitingForSpawn.notify_all();
@@ -906,12 +969,24 @@ void NNEvaluator::serve(
   vector<NNResultBuf*> resultBufs;
   resultBufs.reserve(maxBatchSize);
 
+#ifndef KATAHEX
   vector<NNOutput*> outputBuf;
+#endif
+  auto recordBatch = [&](int numRows) {
+    m_numRowsProcessed.fetch_add(numRows, std::memory_order_relaxed);
+    m_numBatchesProcessed.fetch_add(1, std::memory_order_relaxed);
+    numRowsHandledThisThread += numRows;
+    numBatchesHandledThisThread += 1;
+  };
 
   unique_lock<std::mutex> lock(bufferMutex,std::defer_lock);
   while(true) {
     resultBufs.clear();
+#ifdef KATAHEX
+    int desiredBatchSize = maxBatchSize;
+#else
     int desiredBatchSize = std::min(maxBatchSize, maxRowsToSendPerBatch.load(std::memory_order_acquire));
+#endif
     bool gotAnything = queryQueue.waitPopUpToN(resultBufs,desiredBatchSize);
     // Queue being closed is a signal that we're done.
     if(!gotAnything)
@@ -920,6 +995,17 @@ void NNEvaluator::serve(
     int numRows = (int)resultBufs.size();
     testAssert(numRows > 0);
 
+#ifdef KATAHEX
+    evaluateBatch(gpuHandle,resultBufs,rand);
+    if(!debugSkipNeuralNet)
+      recordBatch(numRows);
+    for(NNResultBuf* row : resultBufs) {
+      lock_guard<std::mutex> resultLock(row->resultMutex);
+      assert(!row->hasResult);
+      row->hasResult = true;
+      row->clientWaitingForResult.notify_all();
+    }
+#else
     bool doRandomize = currentDoRandomize.load(std::memory_order_acquire);
     int defaultSymmetry = currentDefaultSymmetry.load(std::memory_order_acquire);
 
@@ -936,20 +1022,7 @@ void NNEvaluator::serve(
         testAssert(resultBuf->hasResult == false);
         resultBuf->result = std::make_shared<NNOutput>();
 
-        float* policyProbs = resultBuf->result->policyProbs;
-        for(int i = 0; i<NNPos::MAX_NN_POLICY_SIZE; i++)
-          policyProbs[i] = 0;
-
-        // At this point, these aren't probabilities, since this is before the postprocessing
-        // that happens for each result. These just need to be unnormalized log probabilities.
-        // Illegal move filtering happens later.
-        for(int y = 0; y<boardYSize; y++) {
-          for(int x = 0; x<boardXSize; x++) {
-            int pos = NNPos::xyToPos(x,y,nnXLen);
-            policyProbs[pos] = (float)rand.nextGaussian();
-          }
-        }
-        policyProbs[NNPos::locToPos(Board::PASS_LOC,boardXSize,nnXLen,nnYLen)] = (float)rand.nextGaussian();
+        fillRandomPolicy(resultBuf->result->policyProbs,rand,boardXSize,boardYSize,nnXLen,nnYLen);
 
         resultBuf->result->nnXLen = nnXLen;
         resultBuf->result->nnYLen = nnYLen;
@@ -1018,11 +1091,7 @@ void NNEvaluator::serve(
 
       NeuralNet::getOutput(gpuHandle, buf.inputBuffers, numRows, resultBufs.data(), outputBuf);
       testAssert(outputBuf.size() == numRows);
-
-      m_numRowsProcessed.fetch_add(numRows, std::memory_order_relaxed);
-      m_numBatchesProcessed.fetch_add(1, std::memory_order_relaxed);
-      numRowsHandledThisThread += numRows;
-      numBatchesHandledThisThread += 1;
+      recordBatch(numRows);
 
       for(int row = 0; row < numRows; row++) {
         testAssert(resultBufs[row] != NULL);
@@ -1038,15 +1107,21 @@ void NNEvaluator::serve(
       }
     }
 
+#endif
     // Lock and update stats before looping again
     lock.lock();
     numOngoingEvals -= numRows;
 
+#ifdef KATAHEX
+    completedBatches++;
+    waitingForFinish.notify_all();
+#else
     if(numWaitingEvals > 0) {
       numEvalsToAwaken += numWaitingEvals;
       numWaitingEvals = 0;
       waitingForFinish.notify_all();
     }
+#endif
     lock.unlock();
     continue;
   }
@@ -1066,12 +1141,16 @@ void NNEvaluator::waitForNextNNEvalIfAny() {
   if(numOngoingEvals <= 0)
     return;
 
+#ifdef KATAHEX
+  const uint64_t before = completedBatches;
+  waitingForFinish.wait(lock,[&]() { return completedBatches != before; });
+#else
   numWaitingEvals++;
   while(numEvalsToAwaken <= 0 && !isKilled)
     waitingForFinish.wait(lock);
   numEvalsToAwaken--;
+#endif
 }
-
 
 static double softPlus(double x) {
   // Avoid blowup
@@ -1081,6 +1160,7 @@ static double softPlus(double x) {
     return log(1.0 + exp(x));
 }
 
+#ifndef KATAHEX
 static const int daggerPattern[9][8] = {
   {0,0,0,0,0,0,0,0},
   {0,0,0,0,0,0,0,0},
@@ -1168,10 +1248,18 @@ void NNEvaluator::evaluate(
   );
 }
 
+#endif
 void NNEvaluator::evaluate(
   const Board& board,
   const BoardHistory& history,
   Player nextPlayer,
+#ifdef KATAHEX
+  const MiscNNInputParams& nnInputParams,
+  NNResultBuf& buf,
+  bool skipCache
+) {
+  buf.pla = nextPlayer;
+#else
   const SGFMetadata* sgfMeta,
   const MiscNNInputParams& nnInputParamsArg,
   NNResultBuf& buf,
@@ -1179,6 +1267,7 @@ void NNEvaluator::evaluate(
   bool includeOwnerMap
 ) {
   testAssert(!isKilled);
+#endif
   buf.hasResult = false;
 
   if(board.x_size > nnXLen || board.y_size > nnYLen)
@@ -1192,6 +1281,18 @@ void NNEvaluator::evaluate(
                         " and requireExactNNLen, but was asked to evaluate board with different x or y size");
   }
 
+#ifdef KATAHEX
+  Hash128 nnHash = NNInputs::getHash(board, history, nextPlayer, nnInputParams);
+
+  // An ordinary cache entry may have been evaluated in any orientation.
+  if(nnCacheTable && !skipCache && nnInputParams.symmetry == NNInputs::SYMMETRY_NOTSPECIFIED &&
+     nnCacheTable->get(nnHash,buf.result)) {
+    m_numCacheHits.fetch_add(1, std::memory_order_relaxed);
+    buf.hasResult = true;
+    return;
+  }
+  buf.boardShapeForServer = board.shape;
+#else
   // Avoid using policy optimism for humanSL
   MiscNNInputParams nnInputParams = nnInputParamsArg;
   if(numInputMetaChannels > 0)
@@ -1222,16 +1323,27 @@ void NNEvaluator::evaluate(
     }
   }
   buf.includeOwnerMap = includeOwnerMap;
+#endif
 
   buf.boardXSizeForServer = board.x_size;
   buf.boardYSizeForServer = board.y_size;
 
   if(!debugSkipNeuralNet) {
+#ifdef KATAHEX
+    buf.rowSpatial.resize(NativeTensor::NUM_SPATIAL_FEATURES * nnXLen * nnYLen);
+    NNInputs::fillRow(
+      board,history,nextPlayer,nnInputParams,nnXLen,nnYLen,inputsUseNHWC,
+      buf.rowSpatial.data(),buf.rowGlobal.data()
+    );
+#else
     fillRowBufs(board, history, nextPlayer, sgfMeta, nnInputParams, buf);
+#endif
   }
 
   buf.symmetry = nnInputParams.symmetry;
+#ifndef KATAHEX
   buf.policyOptimism = nnInputParams.policyOptimism;
+#endif
 
   unique_lock<std::mutex> lock(bufferMutex);
   numOngoingEvals += 1;
@@ -1245,6 +1357,7 @@ void NNEvaluator::evaluate(
     buf.clientWaitingForResult.wait(resultLock);
   resultLock.unlock();
 
+#ifndef KATAHEX
   // Perform postprocessing on the result - turn the nn output into probabilities
   // As a hack though, if the only thing we were missing was the ownermap, just grab the old policy and values
   // and use those. This avoids recomputing in a randomly different orientation when we just need the ownermap
@@ -1266,10 +1379,16 @@ void NNEvaluator::evaluate(
     buf.result->nnYLen = resultWithoutOwnerMap->nnYLen;
     testAssert(buf.result->whiteOwnerMap != NULL);
   }
-  else {
+  else
+#endif
+  {
     float* policy = buf.result->policyProbs;
 
+#ifdef KATAHEX
+    float policyOutputScaling = 1.0f / nnInputParams.nnPolicyTemperature;
+#else
     float policyOutputScaling = postProcessParams.outputScaleMultiplier / nnInputParams.nnPolicyTemperature;
+#endif
 
     int xSize = board.x_size;
     int ySize = board.y_size;
@@ -1277,6 +1396,21 @@ void NNEvaluator::evaluate(
     float maxPolicy = -1e25f;
     bool isLegal[NNPos::MAX_NN_POLICY_SIZE];
     int legalCount = 0;
+#ifdef KATAHEX
+    bool anyUnpruned = false;
+    for(int i = 0; i < policySize; i++) {
+      Loc loc = NNPos::posToLoc(i,xSize,ySize,nnXLen,nnYLen);
+      isLegal[i] = history.isLegal(board,loc,nextPlayer) && !board.isDeadOrCaptured(loc);
+      anyUnpruned |= isLegal[i];
+    }
+    // If pruning would leave no moves, allow every legal move, including pass.
+    if(!anyUnpruned) {
+      for(int i = 0; i < policySize; i++) {
+        Loc loc = NNPos::posToLoc(i,xSize,ySize,nnXLen,nnYLen);
+        isLegal[i] = history.isLegal(board,loc,nextPlayer);
+      }
+    }
+#else
     testAssert(nextPlayer == history.presumedNextMovePla);
     for(int i = 0; i<policySize; i++) {
       Loc loc = NNPos::posToLoc(i,xSize,ySize,nnXLen,nnYLen);
@@ -1293,12 +1427,14 @@ void NNEvaluator::evaluate(
         }
       }
     }
+#endif
 
     for(int i = 0; i<policySize; i++) {
       float policyValue;
       if(isLegal[i]) {
         legalCount += 1;
         policyValue = policy[i] * policyOutputScaling;
+#ifndef KATAHEX
         // Checked per move because the passing hack below clamps the pass term, which would hide a
         // nonfinite pass logit from the policy sum check.
         if(!isfinite(policyValue)) {
@@ -1306,6 +1442,7 @@ void NNEvaluator::evaluate(
           history.printDebugInfo(cerr,board);
           throw StringError("Got nonfinite for policy");
         }
+#endif
       }
       else
         policyValue = -1e30f;
@@ -1315,10 +1452,16 @@ void NNEvaluator::evaluate(
         maxPolicy = policyValue;
     }
 
+#ifdef KATAHEX
+    applyLocalPolicyFocus(policy,nnXLen,board,history,nnInputParams);
+    assert(legalCount > 0);
+#else
     testAssert(legalCount > 0);
+#endif
 
     float policySum = 0.0f;
 
+#ifndef KATAHEX
     if(nnInputParams.enablePassingHacks) {
       //Cap passing prior policy at 95% (19x other moves)
       float maxPassPolicySumFactor = 19.0f;
@@ -1333,7 +1476,9 @@ void NNEvaluator::evaluate(
       policy[i] = std::max(1e-20f, std::min(exp(policy[i] - maxPolicy), policySum * maxPassPolicySumFactor));
       policySum += policy[i];
     }
-    else {
+    else
+#endif
+    {
       for(int i = 0; i<policySize; i++) {
         policy[i] = exp(policy[i] - maxPolicy);
         policySum += policy[i];
@@ -1367,6 +1512,9 @@ void NNEvaluator::evaluate(
     for(int i = policySize; i<NNPos::MAX_NN_POLICY_SIZE; i++)
       policy[i] = -1.0f;
 
+#ifdef KATAHEX
+    postprocessValue(*buf.result,nextPlayer);
+#else
     buf.result->policyOptimismUsed = (float)nnInputParams.policyOptimism;
 
     // Fix up the value as well. Note that the neural net gives us back the value from the perspective
@@ -1573,6 +1721,7 @@ void NNEvaluator::evaluate(
     else {
       throw StringError("NNEval value postprocessing not implemented for model version");
     }
+#endif
   }
 
 

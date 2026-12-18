@@ -157,8 +157,10 @@ std::shared_ptr<NNOutput>* Search::maybeAddPolicyNoiseAndTemp(SearchThread& thre
   if(!searchParams.rootNoiseEnabled &&
      searchParams.rootPolicyTemperature == 1.0 &&
      searchParams.rootPolicyTemperatureEarly == 1.0 &&
-     rootHintLoc == Board::NULL_LOC &&
-     !avoidMoveUntilRescaleRoot
+     rootHintLoc == Board::NULL_LOC
+#ifndef KATAHEX
+     && !avoidMoveUntilRescaleRoot
+#endif
   )
     return NULL;
   if(oldNNOutput == NULL)
@@ -211,6 +213,7 @@ std::shared_ptr<NNOutput>* Search::maybeAddPolicyNoiseAndTemp(SearchThread& thre
     addDirichletNoise(searchParams, thread.rand, policySize, noisedPolicyProbs);
   }
 
+#ifndef KATAHEX
   if(avoidMoveUntilRescaleRoot) {
     const std::vector<int>& avoidMoveUntilByLoc = rootPla == P_BLACK ? avoidMoveUntilByLocBlack : avoidMoveUntilByLocWhite;
     if(avoidMoveUntilByLoc.size() > 0) {
@@ -234,6 +237,7 @@ std::shared_ptr<NNOutput>* Search::maybeAddPolicyNoiseAndTemp(SearchThread& thre
     }
   }
 
+#endif
   //Move a small amount of policy to the hint move, around the same level that noising it would achieve
   if(rootHintLoc != Board::NULL_LOC) {
     const float propToMove = 0.02f;
@@ -270,6 +274,7 @@ double Search::getResultUtilityFromNN(const NNOutput& nnOutput) const {
   );
 }
 
+#ifndef KATAHEX
 double Search::getScoreUtility(double scoreMeanAvg, double scoreMeanSqAvg) const {
   double scoreMean = scoreMeanAvg;
   double scoreMeanSq = scoreMeanSqAvg;
@@ -303,13 +308,22 @@ double Search::getApproxScoreUtilityDerivative(double scoreMean) const {
 }
 
 
+#endif
 double Search::getUtilityFromNN(const NNOutput& nnOutput) const {
   double resultUtility = getResultUtilityFromNN(nnOutput);
+#ifdef KATAHEX
+  return resultUtility;
+#else
   return resultUtility + getScoreUtility(nnOutput.whiteScoreMean, nnOutput.whiteScoreMeanSq);
+#endif
 }
 
 
 bool Search::isAllowedRootMove(Loc moveLoc) const {
+#ifdef KATAHEX
+  if(moveLoc != Board::PASS_LOC && !rootBoard.isOnBoard(moveLoc))
+    return false;
+#else
   assert(moveLoc == Board::PASS_LOC || rootBoard.isOnBoard(moveLoc));
 
   //A bad situation that can happen that unnecessarily prolongs training games is where one player
@@ -335,6 +349,7 @@ bool Search::isAllowedRootMove(Loc moveLoc) const {
        (rootSafeArea[moveLoc] == opp || rootSafeArea[moveLoc] == rootPla))
       return false;
   }
+#endif
 
   if(searchParams.rootSymmetryPruning && moveLoc != Board::PASS_LOC && rootSymDupLoc[moveLoc]) {
     return false;
@@ -343,6 +358,7 @@ bool Search::isAllowedRootMove(Loc moveLoc) const {
   return true;
 }
 
+#ifndef KATAHEX
 //Must be called after rootSymDupLoc and rootSymmetries are computed for the current search.
 void Search::computeRootSymRepresentativeLocs() {
   for(Loc loc = 0; loc < Board::MAX_ARR_SIZE; loc++) {
@@ -360,6 +376,7 @@ void Search::computeRootSymRepresentativeLocs() {
   }
 }
 
+#endif
 double Search::getPatternBonus(Hash128 patternBonusHash, Player prevMovePla) const {
   if(patternBonusTable == NULL || prevMovePla != plaThatSearchIsFor)
     return 0;
@@ -367,6 +384,7 @@ double Search::getPatternBonus(Hash128 patternBonusHash, Player prevMovePla) con
 }
 
 
+#ifndef KATAHEX
 double Search::getEndingWhiteScoreBonus(const SearchNode& parent, Loc moveLoc) const {
   if(&parent != rootNode || moveLoc == Board::NULL_LOC)
     return 0.0;
@@ -557,6 +575,7 @@ bool Search::shouldSuppressPass(const SearchNode* n) const {
   return false;
 }
 
+#endif
 double Search::interpolateEarly(double halflife, double earlyValue, double value) const {
   double rawHalflives = (double)rootHistory.getCurrentTurnNumber() / halflife;
   double halflives = rawHalflives * 19.0 / sqrt(rootBoard.x_size*rootBoard.y_size);
@@ -565,7 +584,7 @@ double Search::interpolateEarly(double halflife, double earlyValue, double value
 
 void Search::getSelfUtilityLCBAndRadiusZeroVisits(double& lcbBuf, double& radiusBuf) const {
   // Max radius of the entire utility range
-  double utilityRangeRadius = searchParams.winLossUtilityFactor + searchParams.staticScoreUtilityFactor + searchParams.dynamicScoreUtilityFactor;
+  double utilityRangeRadius = getUtilityRangeRadius();
   radiusBuf = 2.0 * utilityRangeRadius * searchParams.lcbStdevs;
   lcbBuf = -radiusBuf;
   return;
@@ -573,15 +592,19 @@ void Search::getSelfUtilityLCBAndRadiusZeroVisits(double& lcbBuf, double& radius
 
 void Search::getSelfUtilityLCBAndRadius(const SearchNode& parent, const SearchNode* child, int64_t edgeVisits, Loc moveLoc, double& lcbBuf, double& radiusBuf) const {
   int64_t childVisits = child->stats.visits.load(std::memory_order_acquire);
+#ifdef KATAHEX
+  (void)moveLoc;
+#else
   double scoreMeanAvg = child->stats.scoreMeanAvg.load(std::memory_order_acquire);
   double scoreMeanSqAvg = child->stats.scoreMeanSqAvg.load(std::memory_order_acquire);
+#endif
   double utilityAvg = child->stats.utilityAvg.load(std::memory_order_acquire);
   double utilitySqAvg = child->stats.utilitySqAvg.load(std::memory_order_acquire);
   double weightSum = child->stats.getChildWeight(edgeVisits,childVisits);
   double weightSqSum = child->stats.getChildWeightSq(edgeVisits,childVisits);
 
   // Max radius of the entire utility range
-  double utilityRangeRadius = searchParams.winLossUtilityFactor + searchParams.staticScoreUtilityFactor + searchParams.dynamicScoreUtilityFactor;
+  double utilityRangeRadius = getUtilityRangeRadius();
   radiusBuf = 2.0 * utilityRangeRadius * searchParams.lcbStdevs;
   lcbBuf = -radiusBuf;
   if(childVisits <= 0 || weightSum <= 0.0 || weightSqSum <= 0.0)
@@ -603,9 +626,13 @@ void Search::getSelfUtilityLCBAndRadius(const SearchNode& parent, const SearchNo
   // Recompute effective sample size now that we have the prior
   ess = weightSum * weightSum / weightSqSum;
 
+#ifdef KATAHEX
+  double utilityWithBonus = utilityAvg;
+#else
   double endingScoreBonus = getEndingWhiteScoreBonus(parent,moveLoc);
   double utilityDiff = getScoreUtilityDiff(scoreMeanAvg, scoreMeanSqAvg, endingScoreBonus);
   double utilityWithBonus = utilityAvg + utilityDiff;
+#endif
   double selfUtility = parent.nextPla == P_WHITE ? utilityWithBonus : -utilityWithBonus;
 
   double utilityVariance = utilitySqAvg - utilityAvg * utilityAvg;

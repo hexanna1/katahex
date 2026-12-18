@@ -40,6 +40,7 @@ AsyncBot::AsyncBot(
   searchThread = std::thread(searchThreadLoop,this,l);
 }
 
+#ifndef KATAHEX
 AsyncBot::AsyncBot(
   const SearchParams& params,
   NNEvaluator* nnEval,
@@ -59,6 +60,33 @@ AsyncBot::AsyncBot(
   search = new Search(params,nnEval,humanEval,l,randSeed);
   searchThread = std::thread(searchThreadLoop,this,l);
 }
+
+void AsyncBot::setKomiIfNew(float newKomi) {
+  stopAndWait();
+  search->setKomiIfNew(newKomi);
+}
+void AsyncBot::setAvoidMoveUntilRescaleRoot(bool b) {
+  stopAndWait();
+  search->setAvoidMoveUntilRescaleRoot(b);
+}
+void AsyncBot::setAlwaysIncludeOwnerMap(bool b) {
+  stopAndWait();
+  search->setAlwaysIncludeOwnerMap(b);
+}
+void AsyncBot::setExternalEvalCache(const std::shared_ptr<EvalCacheTable>& cache) {
+  stopAndWait();
+  search->setExternalEvalCache(cache);
+}
+void AsyncBot::clearEvalCache() {
+  stopAndWait();
+  if(search->evalCache != nullptr)
+    search->evalCache->clear();
+}
+bool AsyncBot::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
+  stopAndWait();
+  return search->makeMove(moveLoc,movePla,preventEncore);
+}
+#endif
 
 AsyncBot::~AsyncBot() {
   stopAndWait();
@@ -109,17 +137,9 @@ void AsyncBot::setPlayerIfNew(Player pla) {
   stopAndWait();
   search->setPlayerIfNew(pla);
 }
-void AsyncBot::setKomiIfNew(float newKomi) {
-  stopAndWait();
-  search->setKomiIfNew(newKomi);
-}
 void AsyncBot::setAvoidMoveUntilByLoc(const std::vector<int>& bVec, const std::vector<int>& wVec) {
   stopAndWait();
   search->setAvoidMoveUntilByLoc(bVec,wVec);
-}
-void AsyncBot::setAvoidMoveUntilRescaleRoot(bool b) {
-  stopAndWait();
-  search->setAvoidMoveUntilRescaleRoot(b);
 }
 void AsyncBot::setRootFocus(const std::vector<Loc>& moves, const std::vector<double>& weights, double prob) {
   search->setRootFocus(moves,weights,prob);
@@ -127,10 +147,6 @@ void AsyncBot::setRootFocus(const std::vector<Loc>& moves, const std::vector<dou
 void AsyncBot::setRootHintLoc(Loc loc) {
   stopAndWait();
   search->setRootHintLoc(loc);
-}
-void AsyncBot::setAlwaysIncludeOwnerMap(bool b) {
-  stopAndWait();
-  search->setAlwaysIncludeOwnerMap(b);
 }
 void AsyncBot::setParams(const SearchParams& params) {
   stopAndWait();
@@ -148,27 +164,14 @@ void AsyncBot::setCopyOfExternalPatternBonusTable(const std::unique_ptr<PatternB
   stopAndWait();
   search->setCopyOfExternalPatternBonusTable(table);
 }
-void AsyncBot::setExternalEvalCache(const std::shared_ptr<EvalCacheTable>& cache) {
-  stopAndWait();
-  search->setExternalEvalCache(cache);
-}
 void AsyncBot::clearSearch() {
   stopAndWait();
   search->clearSearch();
-}
-void AsyncBot::clearEvalCache() {
-  stopAndWait();
-  if(search->evalCache != nullptr)
-    search->evalCache->clear();
 }
 
 bool AsyncBot::makeMove(Loc moveLoc, Player movePla) {
   stopAndWait();
   return search->makeMove(moveLoc,movePla);
-}
-bool AsyncBot::makeMove(Loc moveLoc, Player movePla, bool preventEncore) {
-  stopAndWait();
-  return search->makeMove(moveLoc,movePla,preventEncore);
 }
 
 bool AsyncBot::isLegalTolerant(Loc moveLoc, Player movePla) const {

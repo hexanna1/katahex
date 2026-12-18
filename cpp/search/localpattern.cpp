@@ -21,7 +21,9 @@ void LocalPatternHasher::init(int x, int y, Rand& rand) {
   testAssert(ySize > 0 && ySize % 2 == 1);
   zobristLocalPattern.resize(NUM_BOARD_COLORS * xSize * ySize);
   zobristPla.resize(NUM_BOARD_COLORS);
+#ifndef KATAHEX
   zobristAtari.resize(xSize * ySize);
+#endif
 
   for(int i = 0; i<NUM_BOARD_COLORS; i++) {
     for(int dy = 0; dy<ySize; dy++) {
@@ -37,6 +39,7 @@ void LocalPatternHasher::init(int x, int y, Rand& rand) {
     uint64_t h1 = rand.nextUInt64();
     zobristPla[i] = Hash128(h0,h1);
   }
+#ifndef KATAHEX
   for(int dy = 0; dy<ySize; dy++) {
     for(int dx = 0; dx<xSize; dx++) {
       uint64_t h0 = rand.nextUInt64();
@@ -44,6 +47,7 @@ void LocalPatternHasher::init(int x, int y, Rand& rand) {
       zobristAtari[dy*xSize + dx] = Hash128(h0,h1);
     }
   }
+#endif
 }
 
 LocalPatternHasher::~LocalPatternHasher() {
@@ -67,8 +71,10 @@ Hash128 LocalPatternHasher::getHash(const Board& board, Loc loc, Player pla) con
     int x = Location::getX(loc,board.x_size);
     int y = Location::getY(loc,board.x_size);
     int dxMin = -xRadius, dxMax = xRadius, dyMin = -yRadius, dyMax = yRadius;
-    if(x < xRadius) { dxMin = -x; } else if(x >= board.x_size-xRadius) { dxMax = board.x_size-1-x; }
-    if(y < yRadius) { dyMin = -y; } else if(y >= board.y_size-yRadius) { dyMax = board.y_size-1-y; }
+    if(x < xRadius) { dxMin = -x; }
+    if(x >= board.x_size-xRadius) { dxMax = board.x_size-1-x; }
+    if(y < yRadius) { dyMin = -y; }
+    if(y >= board.y_size-yRadius) { dyMax = board.y_size-1-y; }
     for(int dy = dyMin; dy <= dyMax; dy++) {
       for(int dx = dxMin; dx <= dxMax; dx++) {
         Loc loc2 = loc + dx * dxi + dy * dyi;
@@ -76,8 +82,10 @@ Hash128 LocalPatternHasher::getHash(const Board& board, Loc loc, Player pla) con
         int x2 = dx + xCenter;
         int xy2 = y2 * xSize + x2;
         hash ^= zobristLocalPattern[(int)board.colors[loc2] * xSize * ySize + xy2];
+#ifndef KATAHEX
         if((board.colors[loc2] == P_BLACK || board.colors[loc2] == P_WHITE) && board.getNumLiberties(loc2) == 1)
           hash ^= zobristAtari[xy2];
+#endif
       }
     }
   }
@@ -100,15 +108,23 @@ Hash128 LocalPatternHasher::getHashWithSym(const Board& board, Loc loc, Player p
     int xCenter = xSize/2;
     int yCenter = ySize/2;
 
+#ifdef KATAHEX
+    bool transpose = SymmetryHelpers::isHexTranspose(symmetry);
+    bool flipX = SymmetryHelpers::isHexRotation(symmetry);
+    bool flipY = SymmetryHelpers::isHexRotation(symmetry);
+#else
     bool transpose = SymmetryHelpers::isTranspose(symmetry);
     bool flipX = SymmetryHelpers::isFlipX(symmetry);
     bool flipY = SymmetryHelpers::isFlipY(symmetry);
+#endif
 
     int x = Location::getX(loc,board.x_size);
     int y = Location::getY(loc,board.x_size);
     int dxMin = -xRadius, dxMax = xRadius, dyMin = -yRadius, dyMax = yRadius;
-    if(x < xRadius) { dxMin = -x; } else if(x >= board.x_size-xRadius) { dxMax = board.x_size-1-x; }
-    if(y < yRadius) { dyMin = -y; } else if(y >= board.y_size-yRadius) { dyMax = board.y_size-1-y; }
+    if(x < xRadius) { dxMin = -x; }
+    if(x >= board.x_size-xRadius) { dxMax = board.x_size-1-x; }
+    if(y < yRadius) { dyMin = -y; }
+    if(y >= board.y_size-yRadius) { dyMax = board.y_size-1-y; }
     for(int dy = dyMin; dy <= dyMax; dy++) {
       for(int dx = dxMin; dx <= dxMax; dx++) {
         Loc loc2 = loc + dx * dxi + dy * dyi;
@@ -133,8 +149,10 @@ Hash128 LocalPatternHasher::getHashWithSym(const Board& board, Loc loc, Player p
           symColor = (int)board.colors[loc2];
 
         hash ^= zobristLocalPattern[symColor * xSize * ySize + symXY2];
+#ifndef KATAHEX
         if((board.colors[loc2] == P_BLACK || board.colors[loc2] == P_WHITE) && board.getNumLiberties(loc2) == 1)
           hash ^= zobristAtari[symXY2];
+#endif
       }
     }
   }

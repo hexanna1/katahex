@@ -404,8 +404,11 @@ void SelfplayManager::runDataWriteLoopImpl(ModelData* modelData) {
   }
 
   modelData->tdataWriter->flushIfNonempty();
-  if(modelData->sgfOut != NULL)
+  if(modelData->sgfOut != NULL) {
     modelData->sgfOut->close();
+    if(!*modelData->sgfOut)
+      throw IOError("Could not flush selfplay SGFs for " + modelData->modelName);
+  }
 
   if(logger != NULL)
     logger->write("Data write loop finishing for neural net: " + modelData->modelName);

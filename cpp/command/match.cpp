@@ -10,26 +10,20 @@
 #include "../program/play.h"
 #include "../command/commandline.h"
 #include "../core/test.h"
+#ifdef KATAHEX
+#include "../external/nlohmann_json/json.hpp"
+#endif
 #include "../main.h"
 
-#include <csignal>
+#include "../command/gamecommand.h"
 
 using namespace std;
 
-
-static std::atomic<bool> sigReceived(false);
-static std::atomic<bool> shouldStop(false);
-static void signalHandler(int signal)
-{
-  if(signal == SIGINT || signal == SIGTERM) {
-    sigReceived.store(true);
-    shouldStop.store(true);
-  }
-}
-
 int MainCmds::match(const vector<string>& args) {
   Board::initHash();
+#ifndef KATAHEX
   ScoreValue::initTables();
+#endif
   Rand seedRand;
 
   ConfigParser cfg;
@@ -71,59 +65,84 @@ int MainCmds::match(const vector<string>& args) {
   assert(paramss.size() > 0);
   int numBots = (int)paramss.size();
 
-  //Figure out all pairs of bots that will be playing.
-  std::vector<std::pair<int,int>> matchupsPerRound;
-  {
-    //Load a filter on what bots we actually want to run. By default, include everything.
-    vector<bool> includeBot(numBots);
+  //Resolve the games first, so only bots that actually play need an evaluator.
+  vector<bool> botIsUsed(numBots);
+  vector<pair<int,int>> matchupsPerRound;
+#ifdef KATAHEX
+  std::atomic<size_t> nextScheduledGame(0);
+  // Each JSON line assigns an opening and both bots to a stable output filename.
+  struct ScheduledGame {
+    string id;
+    int black, white;
+    Sgf::PositionSample position;
+  };
+  vector<ScheduledGame> schedule;
+  const bool scheduled = cfg.contains("matchScheduleFile");
+  if(scheduled) {
+    ifstream input;
+    FileUtils::open(input,cfg.getString("matchScheduleFile"));
+    string line;
+    while(getline(input,line)) {
+      auto job = nlohmann::json::parse(line);
+      const int black = job.at("black").get<int>();
+      const int white = job.at("white").get<int>();
+      botIsUsed.at(black) = botIsUsed.at(white) = true;
+      schedule.push_back({job.at("id").get<string>(),black,white,
+                         Sgf::PositionSample::ofJsonLine(job.at("position").dump())});
+    }
+    cfg.markKeyUsed("numGamesTotal");
+    cfg.markKeyUsed("logGamesEvery");
+  }
+#else
+  constexpr bool scheduled = false;
+#endif
+  if(!scheduled) {
+    // Only generated pairs are filtered by includeBots and secondaryBots.
+    vector<bool> includeBot(numBots,true);
     if(cfg.contains("includeBots")) {
       vector<int> includeBotIdxs = cfg.getInts("includeBots",0,Setup::MAX_BOT_PARAMS_FROM_CFG);
+#ifndef KATAHEX
       for(int i = 0; i<includeBotIdxs.size(); i++)
         if(includeBotIdxs[i] < 0 || includeBotIdxs[i] >= numBots)
           throw StringError("includeBots value " + Global::intToString(includeBotIdxs[i]) + " is out of range, numBots is " + Global::intToString(numBots));
-      for(int i = 0; i<numBots; i++) {
-        if(contains(includeBotIdxs,i))
-          includeBot[i] = true;
-      }
-    }
-    else {
-      for(int i = 0; i<numBots; i++) {
-        includeBot[i] = true;
-      }
+#endif
+      for(int i = 0; i<numBots; i++)
+        includeBot[i] = contains(includeBotIdxs,i);
     }
 
     std::vector<int> secondaryBotIdxs;
     if(cfg.contains("secondaryBots"))
       secondaryBotIdxs = cfg.getInts("secondaryBots",0,Setup::MAX_BOT_PARAMS_FROM_CFG);
+#ifdef KATAHEX
+    if(numBots == 1 && includeBot[0])
+      matchupsPerRound.emplace_back(0,0);
+#else
     for(int i = 0; i<secondaryBotIdxs.size(); i++)
       if(secondaryBotIdxs[i] < 0 || secondaryBotIdxs[i] >= numBots)
         throw StringError("secondaryBots value " + Global::intToString(secondaryBotIdxs[i]) + " is out of range, numBots is " + Global::intToString(numBots));
+#endif
 
     for(int i = 0; i<numBots; i++) {
       if(!includeBot[i])
         continue;
-      for(int j = 0; j<numBots; j++) {
-        if(!includeBot[j])
-          continue;
-        if(i < j && !(contains(secondaryBotIdxs,i) && contains(secondaryBotIdxs,j))) {
+      for(int j = i+1; j<numBots; j++) {
+        if(includeBot[j] && !(contains(secondaryBotIdxs,i) && contains(secondaryBotIdxs,j))) {
+          // The game pairer adds the reverse matchup when shuffling each round.
           matchupsPerRound.emplace_back(i,j);
+#ifndef KATAHEX
           matchupsPerRound.emplace_back(j,i);
+#endif
         }
       }
     }
 
     if(cfg.contains("extraPairs")) {
-      std::vector<std::pair<int,int>> pairs = cfg.getNonNegativeIntDashedPairs("extraPairs",0,numBots-1);
-      for(const std::pair<int,int>& pair: pairs) {
-        int p0 = pair.first;
-        int p1 = pair.second;
-        if(cfg.contains("extraPairsAreOneSidedBW") && cfg.getBool("extraPairsAreOneSidedBW")) {
-          matchupsPerRound.emplace_back(p0,p1);
-        }
-        else {
-          matchupsPerRound.emplace_back(p0,p1);
-          matchupsPerRound.emplace_back(p1,p0);
-        }
+      for(const auto& pair: cfg.getNonNegativeIntDashedPairs("extraPairs",0,numBots-1)) {
+        matchupsPerRound.push_back(pair);
+#ifndef KATAHEX
+        if(!cfg.contains("extraPairsAreOneSidedBW") || !cfg.getBool("extraPairsAreOneSidedBW"))
+          matchupsPerRound.emplace_back(pair.second,pair.first);
+#endif
       }
     }
   }
@@ -147,12 +166,12 @@ int MainCmds::match(const vector<string>& args) {
       nnModelFilesByBot[i] = cfg.getString("nnModelFile");
   }
 
-  vector<bool> botIsUsed(numBots);
   for(const std::pair<int,int>& pair : matchupsPerRound) {
     botIsUsed[pair.first] = true;
     botIsUsed[pair.second] = true;
   }
 
+#ifndef KATAHEX
   //Logs, stats, and sgfs identify bots by name, so the bots that play must have distinct names.
   {
     std::map<string,int> botIdxByName;
@@ -169,21 +188,21 @@ int MainCmds::match(const vector<string>& args) {
     }
   }
 
+#endif
   //Load match runner settings
   int numGameThreads = cfg.getInt("numGameThreads",1,16384);
   const string gameSeedBase = Global::uint64ToHexString(seedRand.nextUInt64());
 
-  //Work out an upper bound on how many concurrent nneval requests we could end up making.
-  int expectedConcurrentEvals;
-  {
-    //Work out the max threads any one bot uses
-    int maxBotThreads = 0;
-    for(int i = 0; i<numBots; i++)
-      if(paramss[i].numThreads > maxBotThreads)
-        maxBotThreads = paramss[i].numThreads;
-    //Mutiply by the number of concurrent games we could have
-    expectedConcurrentEvals = maxBotThreads * numGameThreads;
+  //Size the evaluator for the busiest concurrent games.
+  int maxBotThreads = 0;
+  for(int i = 0; i<numBots; i++) {
+#ifdef KATAHEX
+    if(!botIsUsed[i])
+      continue;
+#endif
+    maxBotThreads = std::max(maxBotThreads,paramss[i].numThreads);
   }
+  const int expectedConcurrentEvals = maxBotThreads * numGameThreads;
 
   //Initialize object for randomizing game settings and running games
   PlaySettings playSettings = PlaySettings::loadForMatch(cfg);
@@ -193,6 +212,29 @@ int MainCmds::match(const vector<string>& args) {
   const int maxBoardXSizeUsed = gameRunner->getGameInitializer()->getMaxBoardXSize();
   const int maxBoardYSizeUsed = gameRunner->getGameInitializer()->getMaxBoardYSize();
 
+#ifdef KATAHEX
+  //Load models
+  const bool defaultRequireExactNNLen = minBoardXSizeUsed == maxBoardXSizeUsed && minBoardYSizeUsed == maxBoardYSizeUsed;
+
+  //Model settings use the original bot index. Shared files use the first active bot's settings.
+  map<string,unique_ptr<NNEvaluator>> nnEvals;
+  vector<NNEvaluator*> nnEvalsByBot(numBots);
+  for(int i = 0; i<numBots; i++) {
+    if(!botIsUsed[i])
+      continue;
+    const string& file = nnModelFilesByBot[i];
+    auto& eval = nnEvals[file];
+    if(!eval) {
+      eval.reset(Setup::initializeNNEvaluator(
+        file,file,cfg,logger,seedRand,expectedConcurrentEvals,
+        Setup::loadNNBufferConfig(cfg,maxBoardXSizeUsed,maxBoardYSizeUsed,defaultRequireExactNNLen,i),
+        Setup::SETUP_FOR_MATCH
+      ));
+    }
+    nnEvalsByBot[i] = eval.get();
+  }
+  logger.write("Loaded neural nets");
+#else
   //Initialize neural net inference engine globals, and load models
   Setup::initializeSession(cfg);
   //Bots that play no games get an empty model file so that their model is not loaded.
@@ -214,21 +256,27 @@ int MainCmds::match(const vector<string>& args) {
     Setup::checkNNBufferFitsBoardSize(nnEval, maxBoardXSizeUsed, maxBoardYSizeUsed);
 
   vector<NNEvaluator*> nnEvalsByBot = nnEvals.byIdx;
+#endif
 
   std::vector<std::unique_ptr<PatternBonusTable>> patternBonusTables = Setup::loadAvoidSgfPatternBonusTables(cfg,logger);
   testAssert(patternBonusTables.size() == numBots);
 
   //Initialize object for randomly pairing bots
-  int64_t numGamesTotal = cfg.getInt64("numGamesTotal",1,((int64_t)1) << 62);
-  MatchPairer* matchPairer = new MatchPairer(cfg,numBots,botNames,nnEvalsByBot,paramss,matchupsPerRound,numGamesTotal);
+  unique_ptr<MatchPairer> matchPairer;
+  if(!scheduled) {
+    int64_t numGamesTotal = cfg.getInt64("numGamesTotal",1,((int64_t)1) << 62);
+    matchPairer = make_unique<MatchPairer>(cfg,numBots,botNames,nnEvalsByBot,paramss,matchupsPerRound,numGamesTotal);
+  }
 
   //Check for unused config keys
   cfg.warnUnusedKeys(cerr,&logger);
+#ifndef KATAHEX
   for(int i = 0; i<numBots; i++) {
     if(!botIsUsed[i])
       continue;
     Setup::maybeWarnHumanSLParams(paramss[i],nnEvalsByBot[i],NULL,cerr,&logger);
   }
+#endif
 
   //Done loading!
   //------------------------------------------------------------------------------------
@@ -239,10 +287,7 @@ int MainCmds::match(const vector<string>& args) {
   if(sgfOutputDir != string())
     MakeDir::make(sgfOutputDir);
 
-  if(!std::atomic_is_lock_free(&shouldStop))
-    throw StringError("shouldStop is not lock free, signal-quitting mechanism for terminating matches will NOT work!");
-  std::signal(SIGINT, signalHandler);
-  std::signal(SIGTERM, signalHandler);
+  installGameSignalHandlers();
 
 
   std::mutex statsMutex;
@@ -251,13 +296,16 @@ int MainCmds::match(const vector<string>& args) {
   std::map<string,double> movesByBotMap;
 
   auto runMatchLoop = [
+#ifdef KATAHEX
+    &schedule, &nextScheduledGame, scheduled, &botNames, &nnEvalsByBot, &paramss,
+#endif
     &gameRunner,&matchPairer,&sgfOutputDir,&logger,&gameSeedBase,&patternBonusTables,
     &statsMutex, &gameCount, &timeUsedByBotMap, &movesByBotMap
   ](
     uint64_t threadHash
   ) {
     ofstream* sgfOut = NULL;
-    if(sgfOutputDir.length() > 0) {
+    if(!sgfOutputDir.empty() && matchPairer != nullptr) {
       sgfOut = new ofstream();
       FileUtils::open(*sgfOut, sgfOutputDir + "/" + Global::uint64ToHexString(threadHash) + ".sgfs");
     }
@@ -275,20 +323,58 @@ int MainCmds::match(const vector<string>& args) {
 
       MatchPairer::BotSpec botSpecB;
       MatchPairer::BotSpec botSpecW;
-      if(matchPairer->getMatchup(botSpecB, botSpecW, logger)) {
+#ifdef KATAHEX
+      const ScheduledGame* job = nullptr;
+      bool haveGame;
+      if(scheduled) {
+        size_t index = nextScheduledGame.fetch_add(1);
+        haveGame = index < schedule.size();
+        if(haveGame) {
+          job = &schedule[index];
+          auto spec = [&](int bot) {
+            return MatchPairer::BotSpec{bot,botNames[bot],nnEvalsByBot[bot],paramss[bot]};
+          };
+          botSpecB = spec(job->black);
+          botSpecW = spec(job->white);
+        }
+      }
+      else
+        haveGame = matchPairer->getMatchup(botSpecB, botSpecW, logger);
+#else
+      bool haveGame = matchPairer->getMatchup(botSpecB, botSpecW, logger);
+#endif
+      if(haveGame) {
         string seed = gameSeedBase + ":" + Global::uint64ToHexString(thisLoopSeedRand.nextUInt64());
         std::function<void(const MatchPairer::BotSpec&, Search*)> afterInitialization = [&patternBonusTables](const MatchPairer::BotSpec& spec, Search* search) {
           assert(spec.botIdx < patternBonusTables.size());
           search->setCopyOfExternalPatternBonusTable(patternBonusTables[spec.botIdx]);
         };
         gameData = gameRunner->runGame(
+#ifdef KATAHEX
+          seed, botSpecB, botSpecW, job == nullptr ? nullptr : &job->position, logger,
+#else
           seed, botSpecB, botSpecW, NULL, NULL, logger,
+#endif
           shouldStopFunc, shouldPause, nullptr, afterInitialization, nullptr
         );
       }
 
       bool shouldContinue = gameData != NULL;
       if(gameData != NULL) {
+#ifdef KATAHEX
+        if(job != nullptr && !shouldStop.load() && sgfOutputDir.length() > 0) {
+          string path = sgfOutputDir + "/" + job->id + ".sgf";
+          ofstream out;
+          FileUtils::open(out,path + ".tmp");
+          WriteSgf::writeSgf(out,gameData->bName,gameData->wName,gameData->endHist,gameData,false,true);
+          out << endl;
+          out.close();
+          if(!out)
+            throw IOError("Could not write " + path + ".tmp");
+          // A completed filename is the runner's checkpoint; partial writes stay temporary.
+          FileUtils::rename(path + ".tmp",path);
+        }
+#endif
         if(sgfOut != NULL) {
           WriteSgf::writeSgf(*sgfOut,gameData->bName,gameData->wName,gameData->endHist,gameData,false,true);
           (*sgfOut) << endl;
@@ -343,21 +429,30 @@ int MainCmds::match(const vector<string>& args) {
   for(int i = 0; i<threads.size(); i++)
     threads[i].join();
 
-  delete matchPairer;
+  matchPairer.reset();
   delete gameRunner;
 
+  auto logFinalStats = [&logger](const NNEvaluator* eval) {
+    logger.write(eval->getModelFileName());
+    logger.write("NN rows: " + Global::int64ToString(eval->numRowsProcessed()));
+    logger.write("NN batches: " + Global::int64ToString(eval->numBatchesProcessed()));
+    logger.write("NN avg batch size: " + Global::doubleToString(eval->averageProcessedBatchSize()));
+  };
   nnEvalsByBot.clear();
+#ifdef KATAHEX
+  for(const auto& entry: nnEvals)
+    logFinalStats(entry.second.get());
+  nnEvals.clear();
+#else
   for(int i = 0; i<nnEvals.distinct.size(); i++) {
     if(nnEvals.distinct[i] != NULL) {
-      logger.write(nnEvals.distinct[i]->getModelFileName());
-      logger.write("NN rows: " + Global::int64ToString(nnEvals.distinct[i]->numRowsProcessed()));
-      logger.write("NN batches: " + Global::int64ToString(nnEvals.distinct[i]->numBatchesProcessed()));
-      logger.write("NN avg batch size: " + Global::doubleToString(nnEvals.distinct[i]->averageProcessedBatchSize()));
+      logFinalStats(nnEvals.distinct[i]);
       delete nnEvals.distinct[i];
     }
   }
   NeuralNet::globalCleanup();
   ScoreValue::freeTables();
+#endif
 
   if(sigReceived.load())
     logger.write("Exited cleanly after signal");

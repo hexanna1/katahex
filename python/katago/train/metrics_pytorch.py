@@ -407,21 +407,14 @@ class Metrics:
 
     def get_specific_norms_and_gradient_stats(self,raw_model):
         with torch.no_grad():
-            params = {}
-            for name, param in raw_model.named_parameters():
-                params[name] = param
-
+            params = dict(raw_model.named_parameters())
             stats = {}
+
             def add_norm_and_grad_stats(name):
-                param = params[name]
-                if name.endswith(".weight"):
-                    fanin = param.shape[1]
-                elif name.endswith(".gamma"):
-                    fanin = 1
-                elif name.endwith(".beta"):
-                    fanin = 1
-                else:
-                    assert False, "unimplemented case to compute stats on parameter"
+                param = params.get(name)
+                if param is None or param.grad is None:
+                    return
+                fanin = param.shape[1] if name.endswith(".weight") else 1
 
                 # 1.0 means that the average squared magnitude of a parameter in this tensor is around where
                 # it would be at initialization, assuming it uses the activation that the model generally
@@ -436,33 +429,14 @@ class Metrics:
                 orthograd = param.grad - param * (torch.sum(param.grad * param) / (1e-20 + torch.sum(torch.square(param))))
                 stats[f"{name}.OGRADSC_batch"] = torch.sqrt(torch.mean(torch.square(orthograd))) / compute_gain(raw_model.activation) * math.sqrt(fanin)
 
-            add_norm_and_grad_stats("blocks.1.normactconvp.conv.weight")
-            add_norm_and_grad_stats("blocks.1.blockstack.0.normactconv1.conv.weight")
-            add_norm_and_grad_stats("blocks.1.blockstack.0.normactconv2.conv.weight")
-            add_norm_and_grad_stats("blocks.1.blockstack.1.normactconv2.norm.gamma")
-            add_norm_and_grad_stats("blocks.1.normactconvq.conv.weight")
-            add_norm_and_grad_stats("blocks.1.normactconvq.norm.gamma")
-
-            add_norm_and_grad_stats("blocks.6.normactconvp.conv.weight")
-            add_norm_and_grad_stats("blocks.6.blockstack.0.normactconv1.conv.weight")
-            add_norm_and_grad_stats("blocks.6.blockstack.0.normactconv2.conv.weight")
-            add_norm_and_grad_stats("blocks.6.blockstack.1.normactconv2.norm.gamma")
-            add_norm_and_grad_stats("blocks.6.normactconvq.conv.weight")
-            add_norm_and_grad_stats("blocks.6.normactconvq.norm.gamma")
-
-            add_norm_and_grad_stats("blocks.10.normactconvp.conv.weight")
-            add_norm_and_grad_stats("blocks.10.blockstack.0.normactconv1.conv.weight")
-            add_norm_and_grad_stats("blocks.10.blockstack.0.normactconv2.conv.weight")
-            add_norm_and_grad_stats("blocks.10.blockstack.1.normactconv2.norm.gamma")
-            add_norm_and_grad_stats("blocks.10.normactconvq.conv.weight")
-            add_norm_and_grad_stats("blocks.10.normactconvq.norm.gamma")
-
-            add_norm_and_grad_stats("blocks.16.normactconvp.conv.weight")
-            add_norm_and_grad_stats("blocks.16.blockstack.0.normactconv1.conv.weight")
-            add_norm_and_grad_stats("blocks.16.blockstack.0.normactconv2.conv.weight")
-            add_norm_and_grad_stats("blocks.16.blockstack.1.normactconv2.norm.gamma")
-            add_norm_and_grad_stats("blocks.16.normactconvq.conv.weight")
-            add_norm_and_grad_stats("blocks.16.normactconvq.norm.gamma")
+            for index in (1, 6, 10, 16):
+                prefix = f"blocks.{index}."
+                add_norm_and_grad_stats(prefix + "normactconvp.conv.weight")
+                add_norm_and_grad_stats(prefix + "blockstack.0.normactconv1.conv.weight")
+                add_norm_and_grad_stats(prefix + "blockstack.0.normactconv2.conv.weight")
+                add_norm_and_grad_stats(prefix + "blockstack.1.normactconv2.norm.gamma")
+                add_norm_and_grad_stats(prefix + "normactconvq.conv.weight")
+                add_norm_and_grad_stats(prefix + "normactconvq.norm.gamma")
 
             add_norm_and_grad_stats("policy_head.conv1p.weight")
             add_norm_and_grad_stats("value_head.conv1.weight")
@@ -470,6 +444,144 @@ class Metrics:
             add_norm_and_grad_stats("intermediate_value_head.conv1.weight")
 
         return stats
+
+    @staticmethod
+    def policy_targets(mask, target_policy_ncmove):
+        n, h, w = mask.shape
+        policymask = torch.cat((mask.view(n,h*w),mask.new_ones((n,1))),dim=1)
+
+        target_policy_player = target_policy_ncmove[:, 0, :]
+        target_policy_player = target_policy_player / torch.sum(target_policy_player, dim=1, keepdim=True)
+        target_policy_opponent = target_policy_ncmove[:, 1, :]
+        target_policy_opponent = target_policy_opponent / torch.sum(target_policy_opponent, dim=1, keepdim=True)
+        target_policy_player_soft = (target_policy_player + 1e-7) * policymask
+        target_policy_player_soft = torch.pow(target_policy_player_soft, 0.25)
+        target_policy_player_soft /= torch.sum(target_policy_player_soft, dim=1, keepdim=True)
+        target_policy_opponent_soft = (target_policy_opponent + 1e-7) * policymask
+        target_policy_opponent_soft = torch.pow(target_policy_opponent_soft, 0.25)
+        target_policy_opponent_soft /= torch.sum(target_policy_opponent_soft, dim=1, keepdim=True)
+        return target_policy_player, target_policy_opponent, target_policy_player_soft, target_policy_opponent_soft
+
+    def policy_batch(self, batch):
+        mask = batch["binaryInputNCHW"][:, 0, :, :].contiguous()
+        mask_sum_hw = torch.sum(mask, dim=(1, 2))
+        targets = self.policy_targets(mask, batch["policyTargetsNCMove"])
+        weights = batch["globalTargetsNC"]
+        return mask, mask_sum_hw, targets, weights[:, 26], weights[:, 28]
+
+    def prediction_metrics(self, policy_logits, value_logits, target_policy, policy_weight, global_weight):
+        return {
+            "pacc1_sum": self.accuracy1(policy_logits[:, 0, :], target_policy, policy_weight, global_weight),
+            "vsquare_sum": self.square_value(value_logits, global_weight),
+        }
+
+    def policy_losses(
+        self, policy_logits, targets, target_weight_policy_player, target_weight_policy_opponent,
+        global_weight, metadata_input_nc=None,
+    ):
+        target_policy_player, target_policy_opponent, target_policy_player_soft, target_policy_opponent_soft = targets
+        loss_policy_player = self.loss_policy_player_samplewise(
+            policy_logits[:, 0, :],
+            target_policy_player,
+            target_weight_policy_player,
+            global_weight,
+        ).sum()
+        loss_policy_opponent = self.loss_policy_opponent_samplewise(
+            policy_logits[:, 1, :],
+            target_policy_opponent,
+            target_weight_policy_opponent,
+            global_weight,
+        ).sum()
+
+        target_weight_policy_player_soft = target_weight_policy_player
+        target_weight_policy_opponent_soft = target_weight_policy_opponent
+        if metadata_input_nc is not None:
+            assert metadata_input_nc.shape[0] == target_weight_policy_player_soft.shape[0]
+            # 151 indicates source 0 = katago
+            target_weight_policy_player_soft = target_weight_policy_player_soft * metadata_input_nc[:,151]
+            target_weight_policy_opponent_soft = target_weight_policy_opponent_soft * metadata_input_nc[:,151]
+
+        loss_policy_player_soft = self.loss_policy_player_samplewise(
+            policy_logits[:, 2, :],
+            target_policy_player_soft,
+            target_weight_policy_player_soft,
+            global_weight,
+        ).sum()
+        loss_policy_opponent_soft = self.loss_policy_opponent_samplewise(
+            policy_logits[:, 3, :],
+            target_policy_opponent_soft,
+            target_weight_policy_opponent_soft,
+            global_weight,
+        ).sum()
+        return loss_policy_player, loss_policy_opponent, loss_policy_player_soft, loss_policy_opponent_soft
+
+    def policy_target_metrics(self, targets, target_weight_policy_player, global_weight, weight):
+        target_policy_player, _, target_policy_player_soft, _ = targets
+        nsamples = int(global_weight.shape[0])
+        policy_target_entropy = self.target_entropy(
+            target_policy_player,
+            target_weight_policy_player,
+            global_weight,
+        )
+        soft_policy_target_entropy = self.target_entropy(
+            target_policy_player_soft,
+            target_weight_policy_player,
+            global_weight,
+        )
+
+        return {
+            "wsum": weight * self.world_size,
+            "nsamp": nsamples * self.world_size,
+            "ptentr_sum": policy_target_entropy,
+            "ptsoftentr_sum": soft_policy_target_entropy,
+        }
+
+    @staticmethod
+    def value_targets(target_global_nc):
+        target_value = target_global_nc[:, 0:3]
+        target_td_value = torch.stack(
+            (target_global_nc[:, 4:7], target_global_nc[:, 8:11], target_global_nc[:, 12:15]), dim=1
+        )
+        return target_value, target_td_value
+
+    def value_losses(
+        self, value_logits, td_value_logits, target_value, target_td_value,
+        target_weight_value, target_weight_td_value, global_weight,
+    ):
+        loss_value = self.loss_value_samplewise(
+            value_logits, target_value, target_weight_value, global_weight
+        ).sum()
+
+        loss_td_value_unsummed = self.loss_td_value_samplewise(
+            td_value_logits, target_td_value, target_weight_td_value, global_weight
+        )
+        assert self.num_td_values == 3
+        loss_td_value1 = loss_td_value_unsummed[:,0].sum()
+        loss_td_value2 = loss_td_value_unsummed[:,1].sum()
+        loss_td_value3 = loss_td_value_unsummed[:,2].sum()
+        return loss_value, loss_td_value1, loss_td_value2, loss_td_value3
+
+    def metrics_for_heads(self, raw_model, outputs, batch, main_loss_scale, intermediate_loss_scale, **kwargs):
+        results = self.metrics_dict_batchwise_single_heads_output(
+            raw_model, outputs[0], batch, is_intermediate=False, **kwargs
+        )
+        if main_loss_scale is not None:
+            results["loss_sum"] = main_loss_scale * results["loss_sum"]
+
+        if raw_model.get_has_intermediate_head():
+            assert len(outputs) > 1
+            if intermediate_loss_scale is None:
+                assert not raw_model.training
+                intermediate_loss_scale = 1.0
+            iresults = self.metrics_dict_batchwise_single_heads_output(
+                raw_model, outputs[1], batch, is_intermediate=True, **kwargs
+            )
+            for key,value in iresults.items():
+                if key != "loss_sum":
+                    results["I"+key] = value
+            results["loss_sum"] = results["loss_sum"] + intermediate_loss_scale * iresults["loss_sum"]
+
+        return results
 
     def metrics_dict_batchwise(
         self,
@@ -489,10 +601,8 @@ class Metrics:
         intermediate_loss_scale,
         include_model_norms=True,
     ):
-        results = self.metrics_dict_batchwise_single_heads_output(
-            raw_model,
-            model_output_postprocessed_byheads[0],
-            batch,
+        results = self.metrics_for_heads(
+            raw_model, model_output_postprocessed_byheads, batch, main_loss_scale, intermediate_loss_scale,
             is_training=is_training,
             soft_policy_weight_scale=soft_policy_weight_scale,
             disable_optimistic_policy=disable_optimistic_policy,
@@ -501,39 +611,8 @@ class Metrics:
             td_value_loss_scales=td_value_loss_scales,
             seki_loss_scale=seki_loss_scale,
             variance_time_loss_scale=variance_time_loss_scale,
-            is_intermediate=False,
             include_model_norms=include_model_norms,
         )
-        if main_loss_scale is not None:
-            results["loss_sum"] = main_loss_scale * results["loss_sum"]
-
-        if raw_model.get_has_intermediate_head():
-            assert len(model_output_postprocessed_byheads) > 1
-            if raw_model.training:
-                assert intermediate_loss_scale is not None
-            else:
-                if intermediate_loss_scale is None:
-                    intermediate_loss_scale = 1.0
-
-            if intermediate_loss_scale is not None:
-                iresults = self.metrics_dict_batchwise_single_heads_output(
-                    raw_model,
-                    model_output_postprocessed_byheads[1],
-                    batch,
-                    is_training=is_training,
-                    soft_policy_weight_scale=soft_policy_weight_scale,
-                    disable_optimistic_policy=disable_optimistic_policy,
-                    meta_kata_only_soft_policy=meta_kata_only_soft_policy,
-                    value_loss_scale=value_loss_scale,
-                    td_value_loss_scales=td_value_loss_scales,
-                    seki_loss_scale=seki_loss_scale,
-                    variance_time_loss_scale=variance_time_loss_scale,
-                    is_intermediate=True,
-                )
-                for key,value in iresults.items():
-                    if key != "loss_sum":
-                        results["I"+key] = value
-                results["loss_sum"] = results["loss_sum"] + intermediate_loss_scale * iresults["loss_sum"]
 
         # Only the aggregate loss participates in backward. Keeping every
         # logging component attached makes autograd treat dozens of metrics
@@ -577,41 +656,16 @@ class Metrics:
             scorebelief_logits,
         ) = model_output_postprocessed
 
-        input_binary_nchw = batch["binaryInputNCHW"]
         input_global_nc = batch["globalInputNC"]
-        target_policy_ncmove = batch["policyTargetsNCMove"]
         target_global_nc = batch["globalTargetsNC"]
         score_distribution_ns = batch["scoreDistrN"]
         target_value_nchw = batch["valueTargetsNCHW"]
 
-        mask = input_binary_nchw[:, 0, :, :].contiguous()
-        mask_sum_hw = torch.sum(mask,dim=(1,2))
-
-        n = input_binary_nchw.shape[0]
-        h = input_binary_nchw.shape[2]
-        w = input_binary_nchw.shape[3]
-
-        policymask = torch.cat((mask.view(n,h*w),mask.new_ones((n,1))),dim=1)
-
-        target_policy_player = target_policy_ncmove[:, 0, :]
-        target_policy_player = target_policy_player / torch.sum(target_policy_player, dim=1, keepdim=True)
-        target_policy_opponent = target_policy_ncmove[:, 1, :]
-        target_policy_opponent = target_policy_opponent / torch.sum(target_policy_opponent, dim=1, keepdim=True)
-        target_policy_player_soft = (target_policy_player + 1e-7) * policymask
-        target_policy_player_soft = torch.pow(target_policy_player_soft, 0.25)
-        target_policy_player_soft /= torch.sum(target_policy_player_soft, dim=1, keepdim=True)
-        target_policy_opponent_soft = (target_policy_opponent + 1e-7) * policymask
-        target_policy_opponent_soft = torch.pow(target_policy_opponent_soft, 0.25)
-        target_policy_opponent_soft /= torch.sum(target_policy_opponent_soft, dim=1, keepdim=True)
-
-        target_weight_policy_player = target_global_nc[:, 26]
-        target_weight_policy_opponent = target_global_nc[:, 28]
-
-        target_value = target_global_nc[:, 0:3]
+        mask, mask_sum_hw, targets, target_weight_policy_player, target_weight_policy_opponent = self.policy_batch(batch)
+        n = mask.shape[0]
+        target_policy_player = targets[0]
+        target_value, target_td_value = self.value_targets(target_global_nc)
         target_scoremean = target_global_nc[:, 3]
-        target_td_value = torch.stack(
-            (target_global_nc[:, 4:7], target_global_nc[:, 8:11], target_global_nc[:, 12:15]), dim=1
-        )
         target_td_score = torch.cat(
             (target_global_nc[:, 7:8], target_global_nc[:, 11:12], target_global_nc[:, 15:16]), dim=1
         )
@@ -658,40 +712,10 @@ class Metrics:
         else:
             raise RuntimeError("unsupported version: " + str(raw_model.config["version"]))
 
-        loss_policy_player = self.loss_policy_player_samplewise(
-            policy_logits[:, 0, :],
-            target_policy_player,
-            target_weight_policy_player,
-            global_weight,
-        ).sum()
-        loss_policy_opponent = self.loss_policy_opponent_samplewise(
-            policy_logits[:, 1, :],
-            target_policy_opponent,
-            target_weight_policy_opponent,
-            global_weight,
-        ).sum()
-
-        target_weight_policy_player_soft = target_weight_policy_player
-        target_weight_policy_opponent_soft = target_weight_policy_opponent
-        if meta_kata_only_soft_policy:
-            metadata_input_nc = batch["metadataInputNC"]
-            assert metadata_input_nc.shape[0] == target_weight_policy_player_soft.shape[0]
-            # 151 indicates source 0 = katago
-            target_weight_policy_player_soft = target_weight_policy_player_soft * metadata_input_nc[:,151]
-            target_weight_policy_opponent_soft = target_weight_policy_opponent_soft * metadata_input_nc[:,151]
-
-        loss_policy_player_soft = self.loss_policy_player_samplewise(
-            policy_logits[:, 2, :],
-            target_policy_player_soft,
-            target_weight_policy_player_soft,
-            global_weight,
-        ).sum()
-        loss_policy_opponent_soft = self.loss_policy_opponent_samplewise(
-            policy_logits[:, 3, :],
-            target_policy_opponent_soft,
-            target_weight_policy_opponent_soft,
-            global_weight,
-        ).sum()
+        loss_policy_player, loss_policy_opponent, loss_policy_player_soft, loss_policy_opponent_soft = self.policy_losses(
+            policy_logits, targets, target_weight_policy_player, target_weight_policy_opponent, global_weight,
+            batch["metadataInputNC"] if meta_kata_only_soft_policy else None,
+        )
 
         if raw_model.config["version"] <= 11:
             target_weight_longoptimistic_policy = torch.zeros_like(global_weight)
@@ -781,17 +805,10 @@ class Metrics:
         target_weight_shortoptimistic_policy_sum = (global_weight * target_weight_shortoptimistic_policy).sum()
 
 
-        loss_value = self.loss_value_samplewise(
-            value_logits, target_value, target_weight_value, global_weight
-        ).sum()
-
-        loss_td_value_unsummed = self.loss_td_value_samplewise(
-            td_value_logits, target_td_value, target_weight_td_value, global_weight
+        loss_value, loss_td_value1, loss_td_value2, loss_td_value3 = self.value_losses(
+            value_logits, td_value_logits, target_value, target_td_value,
+            target_weight_value, target_weight_td_value, global_weight,
         )
-        assert self.num_td_values == 3
-        loss_td_value1 = loss_td_value_unsummed[:,0].sum()
-        loss_td_value2 = loss_td_value_unsummed[:,1].sum()
-        loss_td_value3 = loss_td_value_unsummed[:,2].sum()
 
         loss_td_score = self.loss_td_score_samplewise(
             pred_td_score, target_td_score, target_weight_ownership, global_weight
@@ -930,14 +947,6 @@ class Metrics:
             + loss_qvalues_score
         )
 
-        policy_acc1 = self.accuracy1(
-            policy_logits[:, 0, :],
-            target_policy_player,
-            target_weight_policy_player,
-            global_weight,
-        )
-        square_value = self.square_value(value_logits, global_weight)
-
         results = {
             "p0loss_sum": loss_policy_player,
             "p1loss_sum": loss_policy_opponent,
@@ -967,37 +976,15 @@ class Metrics:
             "qwlloss_sum": loss_qvalues_winloss,
             "qscloss_sum": loss_qvalues_score,
             "loss_sum": loss_sum,
-            "pacc1_sum": policy_acc1,
-            "vsquare_sum": square_value,
+            **self.prediction_metrics(policy_logits, value_logits, targets[0], target_weight_policy_player, global_weight),
         }
 
         if is_intermediate:
             return results
         else:
             weight = global_weight.sum()
-            nsamples = int(global_weight.shape[0])
-            policy_target_entropy = self.target_entropy(
-                target_policy_player,
-                target_weight_policy_player,
-                global_weight,
-            )
-            soft_policy_target_entropy = self.target_entropy(
-                target_policy_player_soft,
-                target_weight_policy_player,
-                global_weight,
-            )
-
-            extra_results = {
-                "wsum": weight * self.world_size,
-                "nsamp": nsamples * self.world_size,
-                "ptentr_sum": policy_target_entropy,
-                "ptsoftentr_sum": soft_policy_target_entropy,
-                "sekiweightscale_sum": seki_weight_scale * weight,
-            }
-
+            results.update(self.policy_target_metrics(targets, target_weight_policy_player, global_weight, weight))
+            results["sekiweightscale_sum"] = seki_weight_scale * weight
             if include_model_norms:
-                extra_results.update(self.get_model_norm_metrics(raw_model))
-
-            for key,value in extra_results.items():
-                results[key] = value
+                results.update(self.get_model_norm_metrics(raw_model))
             return results

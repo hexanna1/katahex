@@ -11,7 +11,11 @@
 #include "../game/board.h"
 #include "../game/boardhistory.h"
 #include "../neuralnet/nninputs.h"
+#ifdef KATAHEX
+#include "native/tensor.h"
+#else
 #include "../neuralnet/sgfmetadata.h"
+#endif
 #include "../neuralnet/nninterface.h"
 #include "../search/mutexpool.h"
 
@@ -63,25 +67,37 @@ class NNCacheTable {
 struct NNResultBuf {
   std::condition_variable clientWaitingForResult;
   std::mutex resultMutex;
-  bool hasResult;
-  bool includeOwnerMap;
-  int boardXSizeForServer;
-  int boardYSizeForServer;
+  bool hasResult = false;
+#ifndef KATAHEX
+  bool includeOwnerMap = false;
+#endif
+  int boardXSizeForServer = 0;
+  int boardYSizeForServer = 0;
+#ifdef KATAHEX
+  BoardShape boardShapeForServer = Board::DEFAULT_SHAPE;
+  std::vector<float> rowSpatial;
+  std::array<float,NativeTensor::NUM_GLOBAL_FEATURES> rowGlobal;
+#else
   std::vector<float> rowSpatialBuf;
   std::vector<float> rowGlobalBuf;
   std::vector<float> rowMetaBuf;
-  bool hasRowMeta;
+  bool hasRowMeta = false;
+#endif
   std::shared_ptr<NNOutput> result;
-  bool errorLogLockout; // error flag to restrict log to 1 error to prevent spam
-  int symmetry; // The symmetry to use for this eval
-  double policyOptimism; // The policy optimism to use for this eval
+  bool errorLogLockout = false; //Restrict logging to one error to prevent spam
+  int symmetry = NNInputs::SYMMETRY_NOTSPECIFIED; //Use default or random symmetry unless specified
+#ifdef KATAHEX
+  Player pla = C_EMPTY; //For player-relative Hex symmetry
+#else
+  double policyOptimism = 0.0;
+#endif
 
-  NNResultBuf();
-  ~NNResultBuf();
+  NNResultBuf() = default;
   NNResultBuf(const NNResultBuf& other) = delete;
   NNResultBuf& operator=(const NNResultBuf& other) = delete;
 };
 
+#ifndef KATAHEX
 // Result of NNEvaluator::benchmarkPureForward
 struct NNEvalBenchmarkResult {
   int batchSize;
@@ -110,13 +126,16 @@ struct NNServerBuf {
   NNServerBuf(const NNServerBuf& other) = delete;
   NNServerBuf& operator=(const NNServerBuf& other) = delete;
 };
+#endif
 
 class NNEvaluator {
  public:
   NNEvaluator(
     const std::string& modelName,
     const std::string& modelFileName,
+#ifndef KATAHEX
     const std::string& expectedSha256,
+#endif
     Logger* logger,
     int maxBatchSize,
     int nnXLen,
@@ -126,15 +145,24 @@ class NNEvaluator {
     int nnCacheSizePowerOfTwo,
     int nnMutexPoolSizePowerofTwo,
     bool debugSkipNeuralNet,
+#ifdef KATAHEX
+    const ConfigParser& cfg,
+    enabled_t useFP16Mode,
+#else
     const std::string& homeDataDirOverride,
     enabled_t useFP16Mode,
     int numThreads,
+#endif
     const std::vector<int>& gpuIdxByServerThread,
     const std::string& randSeed,
     bool doRandomize,
     int defaultSymmetry,
+#ifdef KATAHEX
+    BoardShape boardShape
+#else
     // Consulted by the compute backend for its own custom options; not stored.
     ConfigParser& cfg
+#endif
   );
   ~NNEvaluator();
 
@@ -144,13 +172,17 @@ class NNEvaluator {
   std::string getModelName() const;
   std::string getModelFileName() const;
   std::string getInternalModelName() const;
+  // The build-time batch size determines buffer capacity and the compiled shape on fixed-shape backends.
+  int getMaxBatchSize() const;
+  int getNumGpus() const;
+  int getNNXLen() const;
+  int getNNYLen() const;
+  bool getRequireExactNNLen() const;
+
+#ifndef KATAHEX
   std::string getAbbrevInternalModelName() const;
   Logger* getLogger();
   bool isNeuralNetLess() const;
-  // The build-time max batch size: backend buffers are allocated for this many rows, and
-  // fixed-shape backends (NeuralNet::BatchPolicy::FixedShape) pad every inference up to exactly
-  // this many rows, so it is also the one input shape their sessions get compiled for.
-  int getMaxBatchSize() const;
   // An additional cap, at most maxBatchSize, on how many queued queries the server threads will
   // actually send in each batch. On fixed-shape backends lowering this below maxBatchSize only
   // wastes padding rows, since the batch still runs maxBatchSize rows of compute. To genuinely
@@ -160,14 +192,10 @@ class NNEvaluator {
   void setMaxRowsToSendPerBatch(int maxRows);
   bool requiresSGFMetadata() const;
 
-  int getNumGpus() const;
   int getNumServerThreads() const;
   std::set<int> getGpuIdxs() const;
   // One entry per server thread, in thread order, -1 meaning the backend's default device.
   const std::vector<int>& getGpuIdxByServerThread() const;
-  int getNNXLen() const;
-  int getNNYLen() const;
-  bool getRequireExactNNLen() const;
   int getModelVersion() const;
   double getTrunkSpatialConvDepth() const;
   int64_t getNumModelParameters() const;
@@ -191,13 +219,13 @@ class NNEvaluator {
   // Return the "nearest" supported ruleset to desiredRules by this model.
   // Fills supported with true if desiredRules itself was exactly supported, false if some modifications had to be made.
   Rules getSupportedRules(const Rules& desiredRules, bool& supported) const;
+#endif
 
-  // Clear all entires cached in the table
+  // Clear all entries cached in the table
   void clearCache();
 
   // Queue a position for the next neural net batch evaluation and wait for it. Upon evaluation, result
-  // will be supplied in NNResultBuf& buf, the shared_ptr there can grabbed via std::move if desired.
-  // logStream is for some error logging, can be NULL.
+  // will be supplied in buf.result, which can be moved out with std::move.
   // This function is threadsafe.
   void evaluate(
     const Board& board,
@@ -205,6 +233,14 @@ class NNEvaluator {
     Player nextPlayer,
     const MiscNNInputParams& nnInputParams,
     NNResultBuf& buf,
+#ifdef KATAHEX
+    bool skipCache
+  );
+  std::shared_ptr<NNOutput> evaluateRaw(
+    const Board& board, const BoardHistory& hist, Player pla, int symmetry,
+    Player advantagePla, double playoutDoublingAdvantage
+  );
+#else
     bool skipCache,
     bool includeOwnerMap
   );
@@ -229,6 +265,7 @@ class NNEvaluator {
     Rand& rand,
     int numSymmetriesToSample
   );
+#endif
 
   // If there is at least one evaluate ongoing, wait until at least one finishes.
   // Returns immediately if there isn't one ongoing right now.
@@ -244,6 +281,7 @@ class NNEvaluator {
   // should have calls to it and spawnServerThreads singlethreaded.
   void killServerThreads();
 
+#ifndef KATAHEX
   // Set the number of threads and what gpus they use. Only call this if threads are not spawned yet, or have been killed.
   void setNumThreads(const std::vector<int>& gpuIdxByServerThr);
 
@@ -279,6 +317,7 @@ class NNEvaluator {
     int numIterations,
     const std::vector<int>& boardSizes
   );
+#endif
 
   // Some stats
   uint64_t numRowsProcessed() const;
@@ -296,45 +335,73 @@ class NNEvaluator {
   const bool requireExactNNLen;
   const int policySize;
   const bool inputsUseNHWC;
+#ifdef KATAHEX
+  const std::vector<int> gpuIdxByServerThread;
+#else
   const enabled_t usingFP16Mode;
   int numThreads;
   std::vector<int> gpuIdxByServerThread;
+#endif
   const std::string randSeed;
   const bool debugSkipNeuralNet;
-  bool warmupForTiming;
+#ifndef KATAHEX
+  bool warmupForTiming = false;
+#endif
 
-  ComputeContext* computeContext;
-  LoadedModel* loadedModel;
-  NNCacheTable* nnCacheTable;
+  // The context may reference the model, so destroy it first.
+  std::unique_ptr<LoadedModel,decltype(&NeuralNet::freeLoadedModel)> loadedModel;
+  std::unique_ptr<ComputeContext,decltype(&NeuralNet::freeComputeContext)> computeContext;
+  std::unique_ptr<NNCacheTable> nnCacheTable;
   Logger* logger;
 
+#ifndef KATAHEX
   std::string internalModelName;
   int modelVersion;
   int inputsVersion;
   int numInputMetaChannels;
 
   ModelPostProcessParams postProcessParams;
+#endif
 
   int numServerThreadsEverSpawned;
+#ifdef KATAHEX
+  std::vector<std::thread> serverThreads;
+
+  const int maxBatchSize;
+  const bool currentDoRandomize;
+  const int currentDefaultSymmetry;
+  ThreadSafeQueue<NNResultBuf*> queryQueue;
+#else
   std::vector<std::thread*> serverThreads;
 
   const int maxBatchSize;
   // NeuralNet::getNumEffectiveDevices at construction, see getNumGpus()
   const int numEffectiveDevices;
+#endif
 
   // Counters for statistics
   std::atomic<uint64_t> m_numRowsProcessed;
   std::atomic<uint64_t> m_numBatchesProcessed;
-  std::atomic<uint64_t> m_numCacheHits;
+  std::atomic<uint64_t> m_numCacheHits{0};
 
   mutable std::mutex bufferMutex;
 
   // Everything in this section is protected under bufferMutex--------------------------------------------
 
-  bool isKilled; // Flag used for killing server threads
+#ifndef KATAHEX
+  bool isKilled = false; // Flag used for killing server threads
+#endif
   int numServerThreadsStartingUp; // Counter for waiting until server threads are spawned
   std::condition_variable mainThreadWaitingForSpawn; // Condvar for waiting until server threads are spawned
 
+#ifdef KATAHEX
+  int numOngoingEvals; //Queued requests plus rows being evaluated.
+  uint64_t completedBatches; //Progress for terminal waiters, independent of clearStats().
+  std::condition_variable waitingForFinish;
+
+  void evaluateBatch(ComputeHandle* gpuHandle, const std::vector<NNResultBuf*>& resultBufs, Rand& rand);
+  void serve(int serverThreadIdx, const std::string& seed);
+#else
   std::vector<int> serverThreadsIsUsingFP16;
 
   int numOngoingEvals; // Current number of ongoing evals.
@@ -376,6 +443,7 @@ class NNEvaluator {
  public:
   // Helper, for internal use only
   void serve(Rand& rand, int gpuIdxForThisThread, int serverThreadIdx);
+#endif
 };
 
 #endif  // NEURALNET_NNEVAL_H_

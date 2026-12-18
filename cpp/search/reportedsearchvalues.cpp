@@ -11,15 +11,20 @@ ReportedSearchValues::ReportedSearchValues(
   const Search& search,
   double winLossValueAvg,
   double noResultValueAvg,
+#ifndef KATAHEX
   double scoreMeanAvg,
   double scoreMeanSqAvg,
   double leadAvg,
+#endif
   double utilityAvg,
   double totalWeight,
   int64_t totalVisits
 ) {
   winLossValue = winLossValueAvg;
   noResultValue = noResultValueAvg;
+#ifdef KATAHEX
+  (void)search;
+#else
   double scoreMean = scoreMeanAvg;
   double scoreMeanSq = scoreMeanSqAvg;
   double scoreStdev = ScoreValue::getScoreStdev(scoreMean,scoreMeanSq);
@@ -29,6 +34,7 @@ ReportedSearchValues::ReportedSearchValues(
   expectedScore = scoreMean;
   expectedScoreStdev = scoreStdev;
   lead = leadAvg;
+#endif
   utility = utilityAvg;
 
   //Clamp. Due to tiny floating point errors, these could be outside range.
@@ -54,11 +60,13 @@ std::ostream& operator<<(std::ostream& out, const ReportedSearchValues& values) 
   out << "winValue " << values.winValue << "\n";
   out << "lossValue " << values.lossValue << "\n";
   out << "noResultValue " << values.noResultValue << "\n";
+#ifndef KATAHEX
   out << "staticScoreValue " << values.staticScoreValue << "\n";
   out << "dynamicScoreValue " << values.dynamicScoreValue << "\n";
   out << "expectedScore " << values.expectedScore << "\n";
   out << "expectedScoreStdev " << values.expectedScoreStdev << "\n";
   out << "lead " << values.lead << "\n";
+#endif
   out << "winLossValue " << values.winLossValue << "\n";
   out << "utility " << values.utility << "\n";
   out << "weight " << values.weight << "\n";

@@ -137,6 +137,44 @@ static void writeSgfLoc(ostream& out, Loc loc, int xSize, int ySize) {
   out << chars[y];
 }
 
+// Include up to five recent moves without crossing consecutive turns by one player.
+static int sampleHistoryLength(const BoardHistory& hist, Player nextPla) {
+  int turnsAgoToSnap = 0;
+  while(turnsAgoToSnap < 5) {
+    if(turnsAgoToSnap >= hist.moveHistory.size())
+      break;
+    //If a player played twice in a row, then instead snap so as not to have a move history
+    //with a double move by the same player.
+    if(turnsAgoToSnap > 0 && hist.moveHistory[hist.moveHistory.size() - turnsAgoToSnap - 1].pla == hist.moveHistory[hist.moveHistory.size() - turnsAgoToSnap].pla)
+      break;
+    if(turnsAgoToSnap == 0 && hist.moveHistory[hist.moveHistory.size() - turnsAgoToSnap - 1].pla == nextPla)
+      break;
+    turnsAgoToSnap++;
+  }
+  if(hist.moveHistory.size() > 0x3FFFFFFF)
+    throw StringError("hist has too many moves");
+  return turnsAgoToSnap;
+}
+
+static bool writeSetupStones(ostream& out, const Board& board, Color color) {
+  bool found = false;
+  for(int y = 0; y<board.y_size; y++) {
+    for(int x = 0; x<board.x_size; x++) {
+      Loc loc = Location::getLoc(x,y,board.x_size);
+      if(board.colors[loc] != color)
+        continue;
+      if(!found) {
+        out << (color == C_BLACK ? "AB" : "AW");
+        found = true;
+      }
+      out << "[";
+      writeSgfLoc(out,loc,board.x_size,board.y_size);
+      out << "]";
+    }
+  }
+  return found;
+}
+
 bool SgfNode::hasProperty(const char* key) const {
   if(props == nullptr)
     return false;
@@ -320,6 +358,7 @@ Rules SgfNode::getRulesFromRUTagOrFail() const {
   return parsed;
 }
 
+#ifndef KATAHEX
 Player SgfNode::getSgfWinner() const {
   if(!hasProperty("RE"))
     return C_EMPTY;
@@ -331,6 +370,7 @@ Player SgfNode::getSgfWinner() const {
   return C_EMPTY;
 }
 
+#endif
 string SgfNode::getPlayerName(Player pla) const {
   if(pla == P_BLACK) {
     if(!hasProperty("PB"))
@@ -466,6 +506,7 @@ XYSize Sgf::getXYSize() const {
     );
   return XYSize(xSize,ySize);
 }
+#ifndef KATAHEX
 float Sgf::getKomiOrFail() const {
   checkNonEmpty(nodes);
   return nodes[0]->getKomiOrFail();
@@ -707,22 +748,14 @@ int Sgf::getRating(Player pla) const {
 }
 
 
+#endif
+
 string Sgf::getPlayerName(Player pla) const {
-  if(pla == P_BLACK) {
-    if(!nodes[0]->hasProperty("PB"))
-      return "";
-    return nodes[0]->getSingleProperty("PB");
-  }
-  else if(pla == P_WHITE) {
-    if(!nodes[0]->hasProperty("PW"))
-      return "";
-    return nodes[0]->getSingleProperty("PW");
-  }
-  else {
-    ASSERT_UNREACHABLE;
-  }
+  checkNonEmpty(nodes);
+  return nodes[0]->getPlayerName(pla);
 }
 
+#ifndef KATAHEX
 bool Sgf::hasRootProperty(const std::string& property) const {
   if(nodes.size() <= 0)
     return false;
@@ -748,6 +781,7 @@ void Sgf::addRootProperty(const std::string& key, const std::string& value) {
   nodes[0]->addProperty(key,value);
 }
 
+#endif
 void Sgf::getPlacements(vector<Move>& moves, int xSize, int ySize) const {
   moves.clear();
   checkNonEmpty(nodes);
@@ -775,6 +809,10 @@ void Sgf::getMovesHelper(vector<Move>& moves, int xSize, int ySize, vector<Loc>*
     if(sgf->children.size() == 0)
       return;
     if(sgf->children.size() == 1) {
+#ifdef KATAHEX
+      if(sgf->children[0]->nodes.empty() && sgf->children[0]->children.empty())
+        return;
+#endif
       sgf = sgf->children[0].get();
       continue;
     }
@@ -788,11 +826,26 @@ void Sgf::getMovesHelper(vector<Move>& moves, int xSize, int ySize, vector<Loc>*
         maxIndex = i;
       }
     }
+#ifdef KATAHEX
+    if(maxChildDepth == 0)
+      return;
+#endif
     sgf = sgf->children[maxIndex].get();
   }
 }
 
 
+#ifdef KATAHEX
+void Sgf::iterAllUniquePositions(
+  std::set<Hash128>& uniqueHashes, bool hashComments, bool hashParent, bool allowGameOver,
+  const std::function<void(PositionSample&,const BoardHistory&,const std::string&)>& f,
+  BoardShape defaultShape
+) const {
+  // Keep colors, skip the empty root and visit variations in order.
+  constexpr bool flipIfPassOrWFirst = false;
+  constexpr bool tolerateIllegalMoves = false;
+  Rand* rand = nullptr;
+#else
 void Sgf::loadAllUniquePositions(
   std::set<Hash128>& uniqueHashes,
   bool hashComments,
@@ -822,18 +875,28 @@ void Sgf::iterAllUniquePositions(
   const std::function<void(PositionSample&,const BoardHistory&,const std::string&)>& f,
   bool tolerateIllegalMoves
 ) const {
+#endif
   XYSize size = getXYSize();
   int xSize = size.x;
   int ySize = size.y;
 
+#ifdef KATAHEX
+  Board board(xSize,ySize,getBoardShape(defaultShape));
+#else
   Board board(xSize,ySize);
+#endif
   Player nextPla = nodes.size() > 0 ? nodes[0]->getPLSpecifiedColor() : C_EMPTY;
   if(nextPla == C_EMPTY)
     nextPla = C_BLACK;
+#ifdef KATAHEX
+  Rules rules;
+  BoardHistory hist(board,nextPla,rules);
+#else
   Rules rules = Rules::getTrompTaylorish();
   rules.koRule = Rules::KO_SITUATIONAL;
   rules.multiStoneSuicideLegal = true;
   BoardHistory hist(board,nextPla,rules,0,BoardHistoryModes());
+#endif
 
   PositionSample sampleBuf;
   std::vector<std::pair<int64_t,int64_t>> variationTraceNodesBranch;
@@ -843,6 +906,7 @@ void Sgf::iterAllUniquePositions(
     board,hist,nextPla,rules,xSize,ySize,sampleBuf,uniqueHashes,requireUnique,hashComments,hashParent,flipIfPassOrWFirst,allowGameOver,tolerateIllegalMoves,isRoot,fileName,rand,variationTraceNodesBranch,f
   );
 }
+#ifndef KATAHEX
 void Sgf::iterAllPositions(
   bool flipIfPassOrWFirst,
   bool allowGameOver,
@@ -875,6 +939,7 @@ void Sgf::iterAllPositions(
   );
 }
 
+#endif
 void Sgf::iterAllPositionsHelper(
   Board& board, BoardHistory& hist, Player nextPla,
   const Rules& rules, int xSize, int ySize,
@@ -886,7 +951,7 @@ void Sgf::iterAllPositionsHelper(
   bool flipIfPassOrWFirst,
   bool allowGameOver,
   bool tolerateIllegalMoves,
-  bool isRoot,
+  [[maybe_unused]] bool isRoot,
   const std::string& rootFileName,
   Rand* rand,
   std::vector<std::pair<int64_t,int64_t>>& variationTraceNodesBranch,
@@ -903,6 +968,7 @@ void Sgf::iterAllPositionsHelper(
     return trace.str();
   };
 
+#ifndef KATAHEX
   // Interrupt and reset the board history, treating the current board as a fresh setup position, exactly the way
   // a setup (placement/player-change) node does. Keeps an approximate initial turn number for downstream uses.
   auto interruptHistoryLikeSetup = [&]() {
@@ -914,18 +980,24 @@ void Sgf::iterAllPositionsHelper(
     hist.setInitialTurnNumber(initialTurnNumber);
   };
 
+#endif
   vector<Move> buf;
   for(size_t i = 0; i<nodes.size(); i++) {
     string comments;
     if(nodes[i]->hasProperty("C"))
       comments = nodes[i]->getSingleProperty("C");
 
+#ifdef KATAHEX
+    // Only the root PL sets the starting player for these games.
+    constexpr Color plColor = C_EMPTY;
+#else
     //Do the root node even if it has no placements since nothing else will do it.
     if(isRoot && i == 0 && !nodes[i]->hasPlacements()) {
       samplePositionHelper(board,hist,nextPla,sampleBuf,uniqueHashes,requireUnique,hashComments,hashParent,flipIfPassOrWFirst,allowGameOver,comments,f);
     }
 
     Color plColor = nodes[i]->getPLSpecifiedColor();
+#endif
 
     //Handle placements
     if(nodes[i]->hasPlacements() || (plColor != C_EMPTY && plColor != nextPla)) {
@@ -939,6 +1011,9 @@ void Sgf::iterAllPositionsHelper(
           if(board.colors[buf[j].loc] == C_EMPTY && buf[j].pla != C_EMPTY)
             netStonesAdded++;
         }
+#ifdef KATAHEX
+        if(!board.setStones(buf)) {
+#else
         if(tolerateIllegalMoves) {
           // Apply the setup faithfully, then simultaneously remove any zero-liberty stones, warning if any were removed.
           int numRemoved = board.setStonesTolerant(buf);
@@ -947,18 +1022,18 @@ void Sgf::iterAllPositionsHelper(
                  << " SGF trace (branches 0-indexed): " << buildTrace(i) << endl;
           }
         }
-        else {
-          bool suc = board.setStonesFailIfNoLibs(buf);
-          if(!suc) {
-            throw StringError(
-              "Illegal placements in " + rootFileName + " SGF trace (branches 0-indexed): " + buildTrace(i)
-            );
-          }
+        else if(!board.setStonesFailIfNoLibs(buf)) {
+#endif
+          throw StringError(
+            "Illegal placements in " + rootFileName + " SGF trace (branches 0-indexed): " + buildTrace(i)
+          );
         }
       }
 
       if(buf.size() > 0 || (plColor != C_EMPTY && plColor != nextPla)) {
+#ifndef KATAHEX
         board.clearSimpleKoLoc();
+#endif
 
         //Clear history any time placements or player change happen, but make sure we track the initial turn number.
         int64_t initialTurnNumber = hist.initialTurnNumber;
@@ -973,10 +1048,14 @@ void Sgf::iterAllPositionsHelper(
         if(board.numStonesOnBoard() > initialTurnNumber)
           initialTurnNumber = board.numStonesOnBoard();
 
+#ifdef KATAHEX
+        hist.clear(board,nextPla,rules);
+#else
         if(plColor != C_EMPTY && plColor != nextPla) {
           nextPla = plColor;
         }
         hist.clear(board,nextPla,rules,0);
+#endif
         hist.setInitialTurnNumber(initialTurnNumber);
       }
       samplePositionHelper(board,hist,nextPla,sampleBuf,uniqueHashes,requireUnique,hashComments,hashParent,flipIfPassOrWFirst,allowGameOver,comments,f);
@@ -990,6 +1069,9 @@ void Sgf::iterAllPositionsHelper(
       Loc moveLoc = buf[j].loc;
       Player movePla = buf[j].pla;
 
+#ifdef KATAHEX
+      if(!hist.isLegal(board,moveLoc,movePla)) {
+#else
       // Classify the move's legality at several levels:
       // tolerantLegal - playable at all under tolerant rules
       //   * Rejects single-stone suicide, occupied/oob, requires the player is actually one of the two players
@@ -1015,12 +1097,14 @@ void Sgf::iterAllPositionsHelper(
 
       // Strict mode: throw on any move that is illegal under tolerance or that violates simple ko
       if(!tolerateIllegalMoves && (!tolerantLegal || simpleKoBanned)) {
+#endif
         throw StringError(
           "Illegal move in " + rootFileName + " effective turn " + Global::int64ToString((int64_t)(hist.moveHistory.size())+hist.initialTurnNumber) + " move " +
-          Location::toString(moveLoc, board.x_size, board.y_size) + " SGF trace (branches 0-indexed): " + buildTrace(i)
+          Location::toString(moveLoc, board) + " SGF trace (branches 0-indexed): " + buildTrace(i)
         );
       }
 
+#ifndef KATAHEX
       // Tolerant mode, but illegal even under tolerance: skip the move entirely, treating the node like a setup node
       // that did nothing - leave the board unchanged but interrupt/reset history. Warn, and do not sample (the
       // position is unchanged from the prior node).
@@ -1047,6 +1131,7 @@ void Sgf::iterAllPositionsHelper(
       if(interruptHistoryBeforeMove)
         interruptHistoryLikeSetup();
 
+#endif
       bool suc = hist.makeBoardMoveTolerant(board,moveLoc,movePla);
       testAssert(suc);
       (void)suc;
@@ -1054,11 +1139,13 @@ void Sgf::iterAllPositionsHelper(
         throw StringError("too many moves in sgf");
       nextPla = getOpp(movePla);
 
+#ifndef KATAHEX
       // Any move that isn't fully legal under the rules in force interrupts history like a setup node would,
       // even though we played it.
       if(interruptHistoryAfterMove)
         interruptHistoryLikeSetup();
 
+#endif
       samplePositionHelper(board,hist,nextPla,sampleBuf,uniqueHashes,requireUnique,hashComments,hashParent,flipIfPassOrWFirst,allowGameOver,comments,f);
     }
   }
@@ -1084,33 +1171,27 @@ void Sgf::iterAllPositionsHelper(
   }
 }
 
-void Sgf::PositionSample::writePosOfHist(PositionSample& sampleBuf, const BoardHistory& hist, Player nextPla) {
-  //Snap the position 5 turns ago so as to include 5 moves of history.
-  static_assert(BoardHistory::NUM_RECENT_BOARDS > 5, "");
-  int turnsAgoToSnap = 0;
-  while(turnsAgoToSnap < 5) {
-    if(turnsAgoToSnap >= hist.moveHistory.size())
-      break;
-    //If a player played twice in a row, then instead snap so as not to have a move history
-    //with a double move by the same player.
-    if(turnsAgoToSnap > 0 && hist.moveHistory[hist.moveHistory.size() - turnsAgoToSnap - 1].pla == hist.moveHistory[hist.moveHistory.size() - turnsAgoToSnap].pla)
-      break;
-    if(turnsAgoToSnap == 0 && hist.moveHistory[hist.moveHistory.size() - turnsAgoToSnap - 1].pla == nextPla)
-      break;
-    turnsAgoToSnap++;
-  }
-  if(hist.moveHistory.size() > 0x3FFFFFFF)
-    throw StringError("hist has too many moves");
-  int64_t startTurnIdx = (int64_t)hist.moveHistory.size() - turnsAgoToSnap;
 
+#ifdef KATAHEX
+static void writePosOfHist(
+  Sgf::PositionSample& sampleBuf, const Board& board, const BoardHistory& hist, Player nextPla
+) {
+  int startTurnIdx = (int)hist.moveHistory.size() - sampleHistoryLength(hist,nextPla);
+  sampleBuf.board = board;
+  for(int i = (int)hist.moveHistory.size(); i > startTurnIdx; i--)
+    sampleBuf.board.undoMoveAssumeLegal(hist.moveHistory[i-1].loc);
+#else
+void Sgf::PositionSample::writePosOfHist(PositionSample& sampleBuf, const BoardHistory& hist, Player nextPla) {
+  static_assert(BoardHistory::NUM_RECENT_BOARDS > 5, "");
+  int turnsAgoToSnap = sampleHistoryLength(hist,nextPla);
+  int64_t startTurnIdx = (int64_t)hist.moveHistory.size() - turnsAgoToSnap;
   sampleBuf.board = hist.getRecentBoard(turnsAgoToSnap);
+#endif
   if(startTurnIdx < hist.moveHistory.size())
     sampleBuf.nextPla = hist.moveHistory[startTurnIdx].pla;
   else
     sampleBuf.nextPla = nextPla;
-  sampleBuf.moves.clear();
-  for(int64_t i = startTurnIdx; i<(int64_t)hist.moveHistory.size(); i++)
-    sampleBuf.moves.push_back(hist.moveHistory[i]);
+  sampleBuf.moves.assign(hist.moveHistory.begin()+startTurnIdx,hist.moveHistory.end());
   sampleBuf.initialTurnNumber = hist.initialTurnNumber + startTurnIdx;
   sampleBuf.hintLoc = Board::NULL_LOC;
   sampleBuf.weight = 1.0;
@@ -1123,7 +1204,7 @@ void Sgf::samplePositionHelper(
   bool requireUnique,
   bool hashComments,
   bool hashParent,
-  bool flipIfPassOrWFirst,
+  [[maybe_unused]] bool flipIfPassOrWFirst,
   bool allowGameOver,
   const std::string& comments,
   const std::function<void(PositionSample&,const BoardHistory&,const std::string&)>& f
@@ -1138,6 +1219,9 @@ void Sgf::samplePositionHelper(
       return;
   }
 
+#ifdef KATAHEX
+  Hash128 situationHash = board.getSitHash(nextPla);
+#else
   //Hash based on position, player, and simple ko
   Hash128 situationHash = board.pos_hash;
   situationHash ^= Board::ZOBRIST_PLAYER_HASH[nextPla];
@@ -1145,6 +1229,7 @@ void Sgf::samplePositionHelper(
     throw StringError("Unexpected encore phase when sampling position from SGF: " + Global::intToString(hist.encorePhase));
   if(board.ko_loc != Board::NULL_LOC)
     situationHash ^= Board::ZOBRIST_KO_LOC_HASH[board.ko_loc];
+#endif
 
   if(hashComments)
     situationHash.hash0 += Hash::simpleHash(comments.c_str());
@@ -1152,10 +1237,16 @@ void Sgf::samplePositionHelper(
   if(hashParent) {
     Hash128 parentHash = Hash128();
     if(hist.moveHistory.size() > 0) {
+#ifdef KATAHEX
+      Board prevBoard = board;
+      prevBoard.undoMoveAssumeLegal(hist.moveHistory.back().loc);
+      parentHash = prevBoard.pos_hash;
+#else
       const Board& prevBoard = hist.getRecentBoard(1);
       parentHash = prevBoard.pos_hash;
       if(prevBoard.ko_loc != Board::NULL_LOC)
         parentHash ^= Board::ZOBRIST_KO_LOC_HASH[prevBoard.ko_loc];
+#endif
     }
     //Mix in a blended up hash of the previous board state to avoid zobrist cancellation, also swapping halves
     Hash128 mixed = Hash128(Hash::murmurMix(parentHash.hash1),Hash::splitMix64(parentHash.hash0));
@@ -1166,12 +1257,16 @@ void Sgf::samplePositionHelper(
     return;
   uniqueHashes.insert(situationHash);
 
+#ifdef KATAHEX
+  writePosOfHist(sampleBuf,board,hist,nextPla);
+#else
   Sgf::PositionSample::writePosOfHist(sampleBuf, hist, nextPla);
 
   if(flipIfPassOrWFirst) {
     if(hist.hasBlackPassOrWhiteFirst())
       sampleBuf = sampleBuf.getColorFlipped();
   }
+#endif
 
   f(sampleBuf,hist,comments);
 }
@@ -1216,6 +1311,7 @@ std::set<Hash128> Sgf::readExcludes(const vector<string>& files) {
   return excludeHashes;
 }
 
+#ifndef KATAHEX
 string Sgf::PositionSample::toJsonLine(const Sgf::PositionSample& sample) {
   json data;
   data["xSize"] = sample.board.x_size;
@@ -1250,6 +1346,7 @@ string Sgf::PositionSample::toJsonLine(const Sgf::PositionSample& sample) {
     data["exactStart"] = sample.exactStart;
   return data.dump();
 }
+#endif
 
 Sgf::PositionSample Sgf::PositionSample::ofJsonLine(const string& s) {
   PositionSample sample;
@@ -1257,7 +1354,12 @@ Sgf::PositionSample Sgf::PositionSample::ofJsonLine(const string& s) {
     json data = json::parse(s);
     int xSize = data["xSize"].get<int>();
     int ySize = data["ySize"].get<int>();
+#ifdef KATAHEX
+    BoardShape shape = BoardShapeIO::parse(data["shape"].get<string>());
+    sample.board = Board::parseBoard(xSize,ySize,shape,data["board"].get<string>(),'/');
+#else
     sample.board = Board::parseBoard(xSize,ySize,data["board"].get<string>(),'/');
+#endif
     sample.nextPla = PlayerIO::parsePlayer(data["nextPla"].get<string>());
     vector<string> moveLocs = data["moveLocs"].get<vector<string>>();
     vector<string> movePlas = data["movePlas"].get<vector<string>>();
@@ -1286,6 +1388,7 @@ Sgf::PositionSample Sgf::PositionSample::ofJsonLine(const string& s) {
     else
       sample.metadata = string();
 
+#ifndef KATAHEX
     if(data.find("trainingWeight") != data.end())
       sample.trainingWeight = data["trainingWeight"].get<double>();
     else
@@ -1312,6 +1415,7 @@ Sgf::PositionSample Sgf::PositionSample::ofJsonLine(const string& s) {
       else
         sample.exactStart = -1;
     }
+#endif
   }
   catch(nlohmann::detail::exception& e) {
     throw StringError("Error parsing position sample json\n" + s + "\n" + e.what());
@@ -1319,6 +1423,7 @@ Sgf::PositionSample Sgf::PositionSample::ofJsonLine(const string& s) {
   return sample;
 }
 
+#ifndef KATAHEX
 Sgf::PositionSample Sgf::PositionSample::getColorFlipped() const {
   Sgf::PositionSample other = *this;
   Board newBoard(other.board.x_size,other.board.y_size);
@@ -1463,6 +1568,7 @@ bool Sgf::PositionSample::isEqualForTesting(const Sgf::PositionSample& other, bo
 }
 
 
+#endif
 //PARSING---------------------------------------------------------------------
 
 static void sgfFail(const string& msg, const string& str, size_t pos) {
@@ -1661,6 +1767,7 @@ static std::unique_ptr<Sgf> maybeParseSgf(const string& str, size_t& pos) {
     rootSgf = std::move(returnedChild);
   }
 
+#ifndef KATAHEX
   // Hack for missing handicap placements in fox
   int handicap = 0;
   if(rootSgf->nodes.size() > 1
@@ -1709,6 +1816,7 @@ static std::unique_ptr<Sgf> maybeParseSgf(const string& str, size_t& pos) {
       }
     }
   }
+#endif
   return rootSgf;
 }
 
@@ -1731,6 +1839,7 @@ std::unique_ptr<Sgf> Sgf::loadFile(const string& file) {
   return sgf;
 }
 
+#ifndef KATAHEX
 vector<std::unique_ptr<Sgf>> Sgf::loadFiles(const vector<string>& files) {
   vector<std::unique_ptr<Sgf>> sgfs;
   for(int i = 0; i<files.size(); i++) {
@@ -1832,31 +1941,46 @@ CompactSgf::CompactSgf(const Sgf& sgf)
   sgfWinner = rootNode.getSgfWinner();
 }
 
+#endif
 CompactSgf::CompactSgf(Sgf&& sgf)
   :fileName(std::move(sgf.fileName)),
    rootNode(),
    placements(),
    moves(),
+#ifndef KATAHEX
    passForKoLocs(),
+#endif
    xSize(),
+#ifdef KATAHEX
+   ySize()
+#else
    ySize(),
    depth(),
    sgfWinner(),
    hash(sgf.hash)
+#endif
 {
   XYSize size = sgf.getXYSize();
   xSize = size.x;
   ySize = size.y;
+#ifndef KATAHEX
   depth = sgf.depth();
+#endif
 
   sgf.getPlacements(placements, xSize, ySize);
+#ifdef KATAHEX
+  sgf.getMoves(moves, xSize, ySize);
+#else
   sgf.getMoves(moves, xSize, ySize, &passForKoLocs);
+#endif
 
   checkNonEmpty(sgf.nodes);
   rootNode = std::move(*sgf.nodes[0]);
   sgf.nodes.clear();
   sgf.children.clear();
+#ifndef KATAHEX
   sgfWinner = rootNode.getSgfWinner();
+#endif
 }
 
 CompactSgf::~CompactSgf() {
@@ -1873,6 +1997,49 @@ std::unique_ptr<CompactSgf> CompactSgf::loadFile(const string& file) {
   return std::make_unique<CompactSgf>(std::move(*sgf));
 }
 
+#ifdef KATAHEX
+BoardShape SgfNode::getBoardShape(BoardShape defaultShape) const {
+  return hasProperty("BS") ? BoardShapeIO::parse(getSingleProperty("BS")) : defaultShape;
+}
+
+BoardShape Sgf::getBoardShape(BoardShape defaultShape) const {
+  checkNonEmpty(nodes);
+  return nodes[0]->getBoardShape(defaultShape);
+}
+
+Rules CompactSgf::getRulesOrWarn(const Rules& defaultRules, const std::function<void(const string& msg)>& f) const {
+  Rules rules = defaultRules;
+
+  if(!rootNode.hasProperty("RU")) {
+    f("Sgf has no rules, using default rules: " + rules.toString());
+    return rules;
+  }
+  try {
+    return rootNode.getRulesFromRUTagOrFail();
+  }
+  catch(const std::exception& e) {
+    f("WARNING: using default rules " + rules.toString() + " because could not parse sgf rules: " + e.what());
+  }
+  return rules;
+}
+
+Player CompactSgf::setupInitialBoard(Board& board, BoardShape defaultShape) const {
+  board = Board(xSize,ySize,rootNode.getBoardShape(defaultShape));
+  if(!board.setStones(placements))
+    throw StringError("Invalid initial SGF placements");
+
+  Player pla = rootNode.getPLSpecifiedColor();
+  if(pla != C_EMPTY)
+    return pla;
+  if(!moves.empty())
+    return moves.front().pla;
+  for(const Move& placement : placements) {
+    if(placement.pla == P_WHITE)
+      return P_BLACK;
+  }
+  return board.isEmpty() ? P_BLACK : P_WHITE;
+}
+#else
 vector<std::unique_ptr<CompactSgf>> CompactSgf::loadFiles(const vector<string>& files) {
   vector<std::unique_ptr<CompactSgf>> sgfs;
   for(size_t i = 0; i<files.size(); i++) {
@@ -2032,7 +2199,13 @@ void CompactSgf::playMovesAssumeLegal(Board& board, Player& nextPla, BoardHistor
   }
 }
 
+#endif
+
+#ifdef KATAHEX
+void CompactSgf::playMovesTolerant(Board& board, BoardHistory& hist, int64_t turnIdx) const {
+#else
 void CompactSgf::playMovesTolerant(Board& board, Player& nextPla, BoardHistory& hist, int64_t turnIdx, bool preventEncore) const {
+#endif
   if(turnIdx < 0 || turnIdx > (int64_t)moves.size())
     throw StringError(
       Global::strprintf(
@@ -2042,14 +2215,22 @@ void CompactSgf::playMovesTolerant(Board& board, Player& nextPla, BoardHistory& 
     );
 
   for(int64_t i = 0; i<turnIdx; i++) {
+#ifdef KATAHEX
+    Loc loc = moves[i].loc;
+    bool suc = hist.makeBoardMoveTolerant(board,loc,moves[i].pla);
+#else
     Loc loc = getReplayLoc(board,hist,i);
     bool suc = hist.makeBoardMoveTolerant(board,loc,moves[i].pla,preventEncore);
+#endif
     if(!suc)
-      throw StringError("Illegal move in " + fileName + " turn " + Global::int64ToString(i) + " move " + Location::toString(loc, board.x_size, board.y_size));
+      throw StringError("Illegal move in " + fileName + " turn " + Global::int64ToString(i) + " move " + Location::toString(loc, board));
+#ifndef KATAHEX
     nextPla = getOpp(moves[i].pla);
+#endif
   }
 }
 
+#ifndef KATAHEX
 void CompactSgf::setupBoardAndHistAssumeLegal(const Rules& initialRules, Board& board, Player& nextPla, BoardHistory& hist, int64_t turnIdx, const BoardHistoryModes& modes) const {
   const bool useBeganInEncorePhase = true;
   setupInitialBoardAndHist(initialRules, board, nextPla, hist, modes, useBeganInEncorePhase);
@@ -2067,17 +2248,26 @@ void WriteSgf::printGameResult(ostream& out, const BoardHistory& hist)
   printGameResult(out,hist,std::numeric_limits<double>::quiet_NaN());
 }
 void WriteSgf::printGameResult(ostream& out, const BoardHistory& hist, double overrideFinishedWhiteScore) {
+#else
+void WriteSgf::printGameResult(ostream& out, const BoardHistory& hist) {
+#endif
   if(hist.isGameFinished) {
     out << "RE[";
+#ifdef KATAHEX
+    out << WriteSgf::gameResultNoSgfTag(hist);
+#else
     out << WriteSgf::gameResultNoSgfTag(hist, overrideFinishedWhiteScore);
+#endif
     out << "]";
   }
 }
 
 string WriteSgf::gameResultNoSgfTag(const BoardHistory& hist) {
+#ifndef KATAHEX
   return gameResultNoSgfTag(hist,std::numeric_limits<double>::quiet_NaN());
 }
 string WriteSgf::gameResultNoSgfTag(const BoardHistory& hist, double overrideFinishedWhiteScore) {
+#endif
   if(!hist.isGameFinished)
     return "";
   else if(hist.isNoResult)
@@ -2087,6 +2277,14 @@ string WriteSgf::gameResultNoSgfTag(const BoardHistory& hist, double overrideFin
   else if(hist.isResignation && hist.winner == C_WHITE)
     return "W+R";
 
+#ifdef KATAHEX
+  if(hist.winner == C_BLACK)
+    return "B+";
+  if(hist.winner == C_WHITE)
+    return "W+";
+  assert(hist.winner == C_EMPTY);
+  return "0";
+#else
   if(!std::isnan(overrideFinishedWhiteScore)) {
     if(overrideFinishedWhiteScore < 0)
       return "B+" + Global::doubleToString(-overrideFinishedWhiteScore);
@@ -2106,7 +2304,10 @@ string WriteSgf::gameResultNoSgfTag(const BoardHistory& hist, double overrideFin
       ASSERT_UNREACHABLE;
   }
   return "";
+#endif
 }
+
+#ifndef KATAHEX
 void WriteSgf::writeSgf(
   ostream& out, const string& bName, const string& wName,
   const BoardHistory& endHist,
@@ -2166,6 +2367,19 @@ void WriteSgf::writeSgf(
   );
 }
 
+#endif
+
+#ifdef KATAHEX
+void WriteSgf::writeSgf(
+  ostream& out, const string& bName, const string& wName,
+  const BoardHistory& endHist,
+  const FinishedGameData* gameData,
+  bool tryNicerRulesString,
+  bool omitResignPlayerMove
+) {
+  const Board& initialBoard = endHist.initialBoard;
+  const auto& moves = endHist.moveHistory;
+#else
 //Writes the game given by initialBoard, initialPla, initialEncorePhase and moves, as described for writeSgfForMoves.
 static void writeSgfHelper(
   ostream& out, const string& bName, const string& wName,
@@ -2179,55 +2393,77 @@ static void writeSgfHelper(
   const std::vector<std::string>& extraComments
 ) {
   testAssert(moves.size() == passForKoLocs.size());
+#endif
   const Rules& rules = endHist.rules;
 
   int xSize = initialBoard.x_size;
   int ySize = initialBoard.y_size;
   out << "(;FF[4]GM[1]";
+#ifdef KATAHEX
+  out << "BS[" << BoardShapeIO::toString(initialBoard.shape) << "]";
+#endif
   if(xSize == ySize)
     out << "SZ[" << xSize << "]";
   else
     out << "SZ[" << xSize << ":" << ySize << "]";
   out << "PB[" << bName << "]";
   out << "PW[" << wName << "]";
+#ifdef KATAHEX
+  out << "RU[" << (tryNicerRulesString ? rules.toStringMaybeNice() : rules.toString()) << "]";
+  printGameResult(out,endHist);
+#else
   out << "HA[" << handicapForSgf << "]";
 
   out << "KM[" << rules.komi << "]";
   out << "RU[" << (tryNicerRulesString ? rules.toStringNoKomiMaybeNice() : rules.toStringNoKomi()) << "]";
   WriteSgf::printGameResult(out,endHist,overrideFinishedWhiteScore);
+#endif
 
-  bool hasAB = false;
-  for(int y = 0; y<ySize; y++) {
-    for(int x = 0; x<xSize; x++) {
-      Loc loc = Location::getLoc(x,y,xSize);
-      if(initialBoard.colors[loc] == C_BLACK) {
-        if(!hasAB) {
-          out << "AB";
-          hasAB = true;
-        }
-        out << "[";
-        writeSgfLoc(out,loc,xSize,ySize);
-        out << "]";
-      }
+  const bool hasAB = writeSetupStones(out,initialBoard,C_BLACK);
+  const bool hasAW = writeSetupStones(out,initialBoard,C_WHITE);
+
+#ifdef KATAHEX
+  // Preserve the initial player when it cannot be inferred from the first move or setup.
+  const bool omitLast = omitResignPlayerMove && endHist.isResignation && !moves.empty() &&
+                        endHist.winner == getOpp(moves.back().pla);
+  const bool hasFirstMove = !moves.empty() && !(omitLast && moves.size() == 1);
+  Player inferredPla = hasFirstMove ? moves.front().pla : (hasAB && !hasAW ? P_WHITE : P_BLACK);
+  if(inferredPla != endHist.initialPla)
+    out << "PL[" << PlayerIO::playerToStringShort(endHist.initialPla) << "]";
+
+  size_t startTurnIdx = 0;
+  if(gameData != NULL) {
+    startTurnIdx = gameData->startHist.moveHistory.size();
+    out << "C[startTurnIdx=" << startTurnIdx;
+    out << ",initTurnNum=" << gameData->startHist.initialTurnNumber;
+    out << ",gameHash=" << gameData->gameHash;
+
+    if(gameData->mode == FinishedGameData::MODE_NORMAL)
+      out << "," << "gtype=normal";
+    else if(gameData->mode == FinishedGameData::MODE_SGFPOS)
+      out << "," << "gtype=sgfpos";
+    else if(gameData->mode == FinishedGameData::MODE_HINTPOS)
+      out << "," << "gtype=hintpos";
+    else if(gameData->mode == FinishedGameData::MODE_ASYM)
+      out << "," << "gtype=asym";
+    else
+      out << "," << "gtype=other";
+
+    if(gameData->playoutDoublingAdvantage != 0)
+      out << "," << "pdaWhite=" << ((gameData->playoutDoublingAdvantagePla == P_WHITE ? 1 : -1) * gameData->playoutDoublingAdvantage);
+
+    for(int j = 0; j<gameData->changedNeuralNets.size(); j++) {
+      out << ",newNeuralNetTurn" << gameData->changedNeuralNets[j].turnIdx
+          << "=" << gameData->changedNeuralNets[j].name;
     }
-  }
-
-  bool hasAW = false;
-  for(int y = 0; y<ySize; y++) {
-    for(int x = 0; x<xSize; x++) {
-      Loc loc = Location::getLoc(x,y,xSize);
-      if(initialBoard.colors[loc] == C_WHITE) {
-        if(!hasAW) {
-          out << "AW";
-          hasAW = true;
-        }
-        out << "[";
-        writeSgfLoc(out,loc,xSize,ySize);
-        out << "]";
-      }
+    if(gameData->bTimeUsed > 0 || gameData->wTimeUsed > 0) {
+      out << "," << "bTimeUsed=" << gameData->bTimeUsed;
+      out << "," << "wTimeUsed=" << gameData->wTimeUsed;
     }
+    out << "]";
+    assert(moves.size() <= startTurnIdx + gameData->whiteValueTargetsByTurn.size());
   }
-
+#else
   //Readers take the first player from the first move, or if there are no moves, assume white if the setup stones
   //are all black and black otherwise. Record it explicitly only when that would be wrong.
   {
@@ -2304,6 +2540,7 @@ static void writeSgfHelper(
 
   if(commentOut.str().length() > 0)
     out << "C[" << commentOut.str() << "]";
+#endif
 
   string comment;
   for(size_t i = 0; i<moves.size(); i++) {
@@ -2313,8 +2550,12 @@ static void writeSgfHelper(
     Loc loc = moves[i].loc;
     Player pla = moves[i].pla;
 
+#ifdef KATAHEX
+    if(!(omitLast && i+1 == moves.size())) {
+#else
     bool isResignMove = endHist.isGameFinished && endHist.isResignation && endHist.winner == getOpp(pla) && i+1 == moves.size();
     if(!(omitResignPlayerMove && isResignMove)) {
+#endif
       if(pla == P_BLACK)
         out << "B[";
       else
@@ -2322,57 +2563,44 @@ static void writeSgfHelper(
       writeSgfLoc(out,loc,xSize,ySize);
       out << "]";
 
+#ifndef KATAHEX
       if(passForKoLocs[i] != Board::NULL_LOC) {
         out << "TR[";
         writeSgfLoc(out,passForKoLocs[i],xSize,ySize);
         out << "]";
         comment += "Pass for ko";
       }
+#endif
     }
 
     if(gameData != NULL && i >= startTurnIdx) {
       size_t turnAfterStart = i-startTurnIdx;
       if(turnAfterStart < gameData->whiteValueTargetsByTurn.size()) {
         const ValueTargets& targets = gameData->whiteValueTargetsByTurn[turnAfterStart];
-        char winBuf[32];
-        char lossBuf[32];
-        char noResultBuf[32];
-        char scoreBuf[32];
-        sprintf(winBuf,"%.2f",targets.win);
-        sprintf(lossBuf,"%.2f",targets.loss);
-        sprintf(noResultBuf,"%.2f",targets.noResult);
-        sprintf(scoreBuf,"%.1f",targets.score);
         if(comment.length() > 0)
           comment += " ";
-        comment += winBuf;
-        comment += " ";
-        comment += lossBuf;
-        comment += " ";
-        comment += noResultBuf;
-        comment += " ";
-        comment += scoreBuf;
+        comment += Global::strprintf("%.2f %.2f %.2f",targets.win,targets.loss,targets.noResult);
+#ifndef KATAHEX
+        comment += Global::strprintf(" %.1f",targets.score);
+#endif
       }
-      if(turnAfterStart < gameData->policyTargetsByTurn.size()) {
-        bool wasReanalyzed =
-          turnAfterStart < gameData->reanalysisByTurn.size() && gameData->reanalysisByTurn[turnAfterStart].wasReanalyzed;
-        char visitsBuf[32];
+#ifdef KATAHEX
+      const auto& policyTargets = gameData->targetsByTurn;
+#else
+      const auto& policyTargets = gameData->policyTargetsByTurn;
+#endif
+      if(turnAfterStart < policyTargets.size()) {
         if(comment.length() > 0)
           comment += " ";
-        if(wasReanalyzed) {
-          //The move was chosen by the original cheap search, whose visits we report as v=, but the recorded
-          //targets and stats come from the post-game reanalysis search, whose visits we report as rv=.
-          sprintf(visitsBuf,"%d",(int)(gameData->reanalysisByTurn[turnAfterStart].originalNumVisits));
-          comment += "v=";
-          comment += visitsBuf;
-          sprintf(visitsBuf,"%d",(int)(gameData->policyTargetsByTurn[turnAfterStart].unreducedNumVisits));
-          comment += " rv=";
-          comment += visitsBuf;
+#ifndef KATAHEX
+        if(turnAfterStart < gameData->reanalysisByTurn.size() && gameData->reanalysisByTurn[turnAfterStart].wasReanalyzed) {
+          // Report the original cheap search visits before the reanalysis visits.
+          comment += Global::strprintf("v=%d rv=%d",(int)gameData->reanalysisByTurn[turnAfterStart].originalNumVisits,
+                                       (int)policyTargets[turnAfterStart].unreducedNumVisits);
         }
-        else {
-          sprintf(visitsBuf,"%d",(int)(gameData->policyTargetsByTurn[turnAfterStart].unreducedNumVisits));
-          comment += "v=";
-          comment += visitsBuf;
-        }
+        else
+#endif
+          comment += Global::strprintf("v=%d",(int)policyTargets[turnAfterStart].unreducedNumVisits);
       }
       if(turnAfterStart < gameData->targetWeightByTurnUnrounded.size()) {
         char weightBuf[32];
@@ -2387,14 +2615,20 @@ static void writeSgfHelper(
     if(endHist.isGameFinished && i+1 == moves.size()) {
       if(comment.length() > 0)
         comment += " ";
+#ifdef KATAHEX
+      comment += "result=" + WriteSgf::gameResultNoSgfTag(endHist);
+#else
       comment += "result=" + WriteSgf::gameResultNoSgfTag(endHist,overrideFinishedWhiteScore);
+#endif
     }
 
+#ifndef KATAHEX
     if(extraComments.size() > i+1) {
       if(comment.length() > 0)
         comment += " ";
       comment += extraComments[i+1];
     }
+#endif
 
     if(comment.length() > 0)
       out << "C[" << comment << "]";
@@ -2402,6 +2636,7 @@ static void writeSgfHelper(
   out << ")";
 }
 
+#ifndef KATAHEX
 void WriteSgf::writeSgf(
   ostream& out, const string& bName, const string& wName,
   const BoardHistory& endHist,
@@ -2472,3 +2707,4 @@ void WriteSgf::writeSgfForMoves(
     moves,passForKoLocs,NULL,tryNicerRulesString,false,overrideFinishedWhiteScore,std::vector<std::string>()
   );
 }
+#endif

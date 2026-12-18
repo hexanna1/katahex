@@ -3146,7 +3146,7 @@ template<int qHeadDim, int vHeadDim, int BLOCK_Q, int BLOCK_KV, int Q_PER_THREAD
 __device__ __forceinline__
 void flashAttentionTiledImpl(
   const T* Q, const T* K, const T* V, const T* mask, T* output,
-  int seqLen, int numHeads, int numKVHeads, float scale
+  int seqLen, int numHeads, int numKVHeads, float scale, const float* graphBias
 ) {
   const int tid = threadIdx.x;
   const int qBlockStart = blockIdx.x * (BLOCK_Q * Q_PER_THREAD);
@@ -3250,6 +3250,8 @@ void flashAttentionTiledImpl(
           dot += qReg[qi * qHeadDim + d] * kTile[tk * K_TILE_STRIDE + d];
         }
         dot *= scale;
+        if(graphBias != nullptr)
+          dot += graphBias[((size_t)h * seqLen + qPos) * seqLen + kvStart + tk];
 
         float newMax = fmaxf(runningMax[qi], dot);
         float expOldMax = __expf(runningMax[qi] - newMax);
@@ -3287,21 +3289,21 @@ template<int qHeadDim, int vHeadDim, int BLOCK_Q, int BLOCK_KV, int Q_PER_THREAD
 __global__
 void flashAttentionKernelFloat(
   const float* Q, const float* K, const float* V, const float* mask, float* output,
-  int seqLen, int numHeads, int numKVHeads, float scale
+  int seqLen, int numHeads, int numKVHeads, float scale, const float* graphBias
 ) {
   flashAttentionTiledImpl<qHeadDim, vHeadDim, BLOCK_Q, BLOCK_KV, Q_PER_THREAD, float>(
-    Q, K, V, mask, output, seqLen, numHeads, numKVHeads, scale);
+    Q, K, V, mask, output, seqLen, numHeads, numKVHeads, scale, graphBias);
 }
 
 template<int qHeadDim, int vHeadDim, int BLOCK_Q, int BLOCK_KV, int Q_PER_THREAD>
 __global__
 void flashAttentionKernelHalf(
   const half* Q, const half* K, const half* V, const half* mask, half* output,
-  int seqLen, int numHeads, int numKVHeads, float scale
+  int seqLen, int numHeads, int numKVHeads, float scale, const float* graphBias
 ) {
 #ifdef KATAGO_GPU_SUPPORTS_FP16
   flashAttentionTiledImpl<qHeadDim, vHeadDim, BLOCK_Q, BLOCK_KV, Q_PER_THREAD, half>(
-    Q, K, V, mask, output, seqLen, numHeads, numKVHeads, scale);
+    Q, K, V, mask, output, seqLen, numHeads, numKVHeads, scale, graphBias);
 #endif
 }
 
@@ -3312,7 +3314,7 @@ void flashAttentionKernelHalf(
     int totalQPerBlock = (BQ) * (QPT);                                          \
     dim3 grid((seqLen + totalQPerBlock - 1) / totalQPerBlock, numHeads, batchSize); \
     flashAttentionKernelFloat<(QD), (VD), (BQ), (BKV), (QPT)><<<grid, (BQ), 0, stream>>>( \
-      Q, K, V, mask, output, seqLen, numHeads, numKVHeads, scale);              \
+      Q, K, V, mask, output, seqLen, numHeads, numKVHeads, scale, graphBias);              \
   } while(0)
 
 #define FA_LAUNCH_HALF(QD, VD, BQ, BKV, QPT)                                    \
@@ -3320,12 +3322,12 @@ void flashAttentionKernelHalf(
     int totalQPerBlock = (BQ) * (QPT);                                          \
     dim3 grid((seqLen + totalQPerBlock - 1) / totalQPerBlock, numHeads, batchSize); \
     flashAttentionKernelHalf<(QD), (VD), (BQ), (BKV), (QPT)><<<grid, (BQ), 0, stream>>>(  \
-      Q, K, V, mask, output, seqLen, numHeads, numKVHeads, scale);              \
+      Q, K, V, mask, output, seqLen, numHeads, numKVHeads, scale, graphBias);              \
   } while(0)
 
 void customCudaFlashAttention(
   const float* Q, const float* K, const float* V, const float* mask, float* output,
-  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int vHeadDim, cudaStream_t stream
+  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int vHeadDim, const float* graphBias, cudaStream_t stream
 ) {
   if(batchSize > 65535 || numHeads > 65535)
     throw std::runtime_error("customCudaFlashAttention: batchSize or numHeads too large");
@@ -3346,7 +3348,7 @@ void customCudaFlashAttention(
 }
 void customCudaFlashAttention(
   const half* Q, const half* K, const half* V, const half* mask, half* output,
-  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int vHeadDim, cudaStream_t stream
+  int batchSize, int seqLen, int numHeads, int numKVHeads, int qHeadDim, int vHeadDim, const float* graphBias, cudaStream_t stream
 ) {
   if(batchSize > 65535 || numHeads > 65535)
     throw std::runtime_error("customCudaFlashAttention: batchSize or numHeads too large");

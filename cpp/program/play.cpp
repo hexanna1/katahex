@@ -8,6 +8,10 @@
 #include "../search/asyncbot.h"
 #include "../search/searchnode.h"
 #include "../dataio/files.h"
+#ifdef KATAHEX
+#include "../game/randomopening.h"
+#include <cmath>
+#endif
 
 #include "../core/test.h"
 
@@ -15,6 +19,37 @@ using namespace std;
 
 //----------------------------------------------------------------------------------------------------------
 
+const Sgf::PositionSample* GameInitializer::sampleStartOrHint() {
+  if(startPosesProb > 0 && rand.nextBool(startPosesProb)) {
+    testAssert(!startPoses.empty());
+    return &startPoses[rand.nextIndexCumulative(startPosCumProbs.data(),startPosCumProbs.size())];
+  }
+  if(hintPosesProb > 0 && rand.nextBool(hintPosesProb)) {
+    testAssert(!hintPoses.empty());
+    return &hintPoses[rand.nextIndexCumulative(hintPosCumProbs.data(),hintPosCumProbs.size())];
+  }
+  return NULL;
+}
+
+static bool chooseAsymmetricPlayouts(
+  double probability, double maxRatio, bool forceWhite, Rand& rand, OtherGameProperties& props
+) {
+  if(probability <= 0 || !rand.nextBool(probability))
+    return false;
+  testAssert(maxRatio >= 1.0);
+  props.playoutDoublingAdvantage = rand.nextDouble(log(maxRatio) / log(2.0));
+  props.playoutDoublingAdvantagePla = forceWhite || rand.nextBool(0.5) ? C_WHITE : C_BLACK;
+  return true;
+}
+
+static void shuffleMatchups(vector<pair<int,int>>& matchups, Rand& rand) {
+  for(int i = (int)matchups.size()-1; i >= 1; i--)
+    std::swap(matchups[i],matchups[rand.nextUInt(i+1)]);
+}
+
+#ifdef KATAHEX
+#include "../../games/program/gameinit.inc"
+#else
 InitialPosition::InitialPosition()
   :board(),hist(),pla(C_EMPTY),isPlainFork(false),isSekiFork(false),isHintFork(false),trainingWeight(1.0)
 {}
@@ -211,21 +246,72 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
   sgfCompensateKomiProb = cfg.contains("sgfCompensateKomiProb") ? cfg.getDouble("sgfCompensateKomiProb",0.0,1.0) : forkCompensateKomiProb;
   komiAllowIntegerProb = cfg.contains("komiAllowIntegerProb") ? cfg.getDouble("komiAllowIntegerProb",0.0,1.0) : 1.0;
 
-  auto generateCumProbs = [](const vector<Sgf::PositionSample>& poses, double lambda, const string& posesDesc, double& effectiveSampleSize) {
+  loadStartAndHintPositions(cfg,logger);
+
+  if(allowedBSizes.size() <= 0)
+    throw IOError("bSizes or bSizesXY must have at least one value in " + cfg.getFileName());
+  if(allowedBSizes.size() != allowedBSizeRelProbs.size())
+    throw IOError("bSizes or bSizesXY and bSizeRelProbs must have same number of values in " + cfg.getFileName());
+
+  setBoardSizeLimits();
+
+  noResultStdev = cfg.contains("noResultStdev") ? cfg.getDouble("noResultStdev",0.0,1.0) : 0.0;
+  numExtraBlackFixed = cfg.contains("numExtraBlackFixed") ? cfg.getInt("numExtraBlackFixed",1,18) : 0;
+  drawRandRadius = cfg.contains("drawRandRadius") ? cfg.getDouble("drawRandRadius",0.0,1.0) : 0.0;
+}
+
+#endif
+
+void GameInitializer::setBoardSizeLimits() {
+  minBoardXSize = allowedBSizes[0].first;
+  minBoardYSize = allowedBSizes[0].second;
+  maxBoardXSize = allowedBSizes[0].first;
+  maxBoardYSize = allowedBSizes[0].second;
+  for(const std::pair<int,int>& bSize : allowedBSizes) {
+    minBoardXSize = std::min(minBoardXSize, bSize.first);
+    minBoardYSize = std::min(minBoardYSize, bSize.second);
+    maxBoardXSize = std::max(maxBoardXSize, bSize.first);
+    maxBoardYSize = std::max(maxBoardYSize, bSize.second);
+  }
+  //Start and hint positions are played at their own board size, which may be outside bSizes.
+  for(const Sgf::PositionSample& pos : startPoses) {
+    minBoardXSize = std::min(minBoardXSize, pos.board.x_size);
+    minBoardYSize = std::min(minBoardYSize, pos.board.y_size);
+    maxBoardXSize = std::max(maxBoardXSize, pos.board.x_size);
+    maxBoardYSize = std::max(maxBoardYSize, pos.board.y_size);
+  }
+  for(const Sgf::PositionSample& pos : hintPoses) {
+    minBoardXSize = std::min(minBoardXSize, pos.board.x_size);
+    minBoardYSize = std::min(minBoardYSize, pos.board.y_size);
+    maxBoardXSize = std::max(maxBoardXSize, pos.board.x_size);
+    maxBoardYSize = std::max(maxBoardYSize, pos.board.y_size);
+  }
+}
+
+void GameInitializer::loadStartAndHintPositions(ConfigParser& cfg, Logger& logger) {
+  auto generateCumProbs = [](const vector<Sgf::PositionSample>& poses, double lambda, [[maybe_unused]] const string& posesDesc, double& effectiveSampleSize) {
     int64_t minInitialTurnNumber = 0;
     for(size_t i = 0; i<poses.size(); i++)
-      minInitialTurnNumber = std::min(minInitialTurnNumber, poses[i].initialTurnNumber);
+      minInitialTurnNumber = std::min<int64_t>(minInitialTurnNumber, poses[i].initialTurnNumber);
 
     vector<double> cumProbs;
     cumProbs.resize(poses.size());
     // Fill with uncumulative probs
     for(size_t i = 0; i<poses.size(); i++) {
+#ifdef KATAHEX
+      int64_t startTurn = poses[i].initialTurnNumber + (int64_t)poses[i].moves.size() - minInitialTurnNumber;
+#else
       int64_t startTurn = poses[i].getCurrentTurnNumber() - minInitialTurnNumber;
+#endif
       cumProbs[i] = exp(-startTurn * lambda) * poses[i].weight;
     }
     for(size_t i = 0; i<poses.size(); i++) {
       if(!(cumProbs[i] > -1e200 && cumProbs[i] < 1e200)) {
+#ifdef KATAHEX
+        throw StringError("startPos found bad unnormalized probability: " + Global::doubleToString(cumProbs[i]));
+#else
         throw StringError("Invalid weight for one of the " + posesDesc + ": " + Global::doubleToString(cumProbs[i]));
+#endif
       }
     }
 
@@ -242,9 +328,10 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
     for(size_t i = 1; i<poses.size(); i++)
       cumProbs[i] += cumProbs[i-1];
 
+#ifndef KATAHEX
     if(poses.size() > 0 && !(cumProbs[poses.size()-1] > 0.0))
       throw StringError("Total weight of the " + posesDesc + " must be positive but is " + Global::doubleToString(cumProbs[poses.size()-1]));
-
+#endif
     return cumProbs;
   };
 
@@ -275,17 +362,21 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
     };
     int64_t numExcluded = 0;
     for(size_t i = 0; i<files.size(); i++) {
-      std::unique_ptr<Sgf> sgf = nullptr;
       try {
-        sgf = Sgf::loadFile(files[i]);
-        if(contains(excludeHashes,sgf->hash))
+        std::unique_ptr<Sgf> loaded = Sgf::loadFile(files[i]);
+        Sgf& sgf = *loaded;
+        if(contains(excludeHashes,sgf.hash))
           numExcluded += 1;
         else {
           bool hashComments = false;
           bool hashParent = false;
-          bool flipIfPassOrWFirst = true;
           bool allowGameOver = false;
-          sgf->iterAllUniquePositions(uniqueHashes, hashComments, hashParent, flipIfPassOrWFirst, allowGameOver, NULL, posHandler);
+#ifdef KATAHEX
+          sgf.iterAllUniquePositions(uniqueHashes, hashComments, hashParent, allowGameOver, posHandler, boardShape);
+#else
+          bool flipIfPassOrWFirst = true;
+          sgf.iterAllUniquePositions(uniqueHashes, hashComments, hashParent, flipIfPassOrWFirst, allowGameOver, NULL, posHandler);
+#endif
         }
       }
       catch(const StringError& e) {
@@ -303,7 +394,11 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
       startPosesProb = 0;
     }
     else {
+#ifdef KATAHEX
+      logger.write("Cumulative unnormalized probability for start poses: " + Global::doubleToString(startPosCumProbs[startPoses.size()-1]));
+#else
       logger.write("Total weight of start positions: " + Global::doubleToString(startPosCumProbs[startPoses.size()-1]));
+#endif
       logger.write("Effective sample size for start poses: " + Global::doubleToString(ess));
     }
   }
@@ -318,10 +413,14 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
 
     vector<string> files;
     std::function<bool(const string&)> fileFilter = [](const string& fileName) {
+#ifdef KATAHEX
+      return Global::isSuffix(fileName,".hintposes.txt");
+#else
       return
         Global::isSuffix(fileName,".hintposes.txt") ||
         Global::isSuffix(fileName,".startposes.txt") ||
         Global::isSuffix(fileName,".bookposes.txt");
+#endif
     };
     for(int i = 0; i<dirs.size(); i++) {
       string dir = Global::trim(dirs[i]);
@@ -342,6 +441,7 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
             logger.write(string("ERROR parsing hintpos: ") + err.what());
             continue;
           }
+#ifndef KATAHEX
           //Unlike positions sent by a server to contribute, which fall back to this run's own choice of rules,
           //locally loaded positions with bad rules or encore phase are an error in the run's setup.
           Rules rulesBuf;
@@ -351,6 +451,7 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
             throw StringError("Invalid rules, encorePhase, or exactStart in " + files[i] + ": " + errorMessage + "\n" + line);
           if(!posSample.hasValidWeights(errorMessage))
             throw StringError("Invalid weight in " + files[i] + ": " + errorMessage + "\n" + line);
+#endif
           hintPoses.push_back(posSample);
         }
       }
@@ -365,45 +466,17 @@ void GameInitializer::initShared(ConfigParser& cfg, Logger& logger) {
       hintPosesProb = 0;
     }
     else {
+#ifdef KATAHEX
+      logger.write("Cumulative unnormalized probability for hint poses: " + Global::doubleToString(hintPosCumProbs[hintPoses.size()-1]));
+#else
       logger.write("Total weight of hint positions: " + Global::doubleToString(hintPosCumProbs[hintPoses.size()-1]));
+#endif
       logger.write("Effective sample size for hint poses: " + Global::doubleToString(ess));
     }
   }
-
-  if(allowedBSizes.size() <= 0)
-    throw IOError("bSizes or bSizesXY must have at least one value in " + cfg.getFileName());
-  if(allowedBSizes.size() != allowedBSizeRelProbs.size())
-    throw IOError("bSizes or bSizesXY and bSizeRelProbs must have same number of values in " + cfg.getFileName());
-
-  minBoardXSize = allowedBSizes[0].first;
-  minBoardYSize = allowedBSizes[0].second;
-  maxBoardXSize = allowedBSizes[0].first;
-  maxBoardYSize = allowedBSizes[0].second;
-  for(const std::pair<int,int>& bSize : allowedBSizes) {
-    minBoardXSize = std::min(minBoardXSize, bSize.first);
-    minBoardYSize = std::min(minBoardYSize, bSize.second);
-    maxBoardXSize = std::max(maxBoardXSize, bSize.first);
-    maxBoardYSize = std::max(maxBoardYSize, bSize.second);
-  }
-  //Start and hint positions are played at their own board size, which may be outside bSizes.
-  for(const Sgf::PositionSample& pos : startPoses) {
-    minBoardXSize = std::min(minBoardXSize, pos.board.x_size);
-    minBoardYSize = std::min(minBoardYSize, pos.board.y_size);
-    maxBoardXSize = std::max(maxBoardXSize, pos.board.x_size);
-    maxBoardYSize = std::max(maxBoardYSize, pos.board.y_size);
-  }
-  for(const Sgf::PositionSample& pos : hintPoses) {
-    minBoardXSize = std::min(minBoardXSize, pos.board.x_size);
-    minBoardYSize = std::min(minBoardYSize, pos.board.y_size);
-    maxBoardXSize = std::max(maxBoardXSize, pos.board.x_size);
-    maxBoardYSize = std::max(maxBoardYSize, pos.board.y_size);
-  }
-
-  noResultStdev = cfg.contains("noResultStdev") ? cfg.getDouble("noResultStdev",0.0,1.0) : 0.0;
-  numExtraBlackFixed = cfg.contains("numExtraBlackFixed") ? cfg.getInt("numExtraBlackFixed",1,18) : 0;
-  drawRandRadius = cfg.contains("drawRandRadius") ? cfg.getDouble("drawRandRadius",0.0,1.0) : 0.0;
 }
 
+#ifndef KATAHEX
 GameInitializer::~GameInitializer()
 {}
 
@@ -538,6 +611,8 @@ bool GameInitializer::tryGetStartPosRules(
 std::vector<std::pair<int,int>> GameInitializer::getAllowedBSizes() const {
   return allowedBSizes;
 }
+#endif
+
 int GameInitializer::getMinBoardXSize() const {
   return minBoardXSize;
 }
@@ -551,6 +626,7 @@ int GameInitializer::getMaxBoardYSize() const {
   return maxBoardYSize;
 }
 
+#ifndef KATAHEX
 Rules GameInitializer::createRules() {
   lock_guard<std::mutex> lock(createGameMutex);
   return createRulesUnsynchronized();
@@ -620,25 +696,7 @@ void GameInitializer::createGameSharedUnsynchronized(
   int bSizeIdx = rand.nextUInt(allowedBSizeRelProbs.data(),allowedBSizeRelProbs.size());
   Rules rules = createRulesUnsynchronized();
 
-  const Sgf::PositionSample* posSample = NULL;
-  if(startPosSample != NULL)
-    posSample = startPosSample;
-
-  if(posSample == NULL) {
-    if(startPosesProb > 0 && rand.nextBool(startPosesProb)) {
-      testAssert(startPoses.size() > 0);
-      size_t r = rand.nextIndexCumulative(startPosCumProbs.data(),startPosCumProbs.size());
-      assert(r < startPosCumProbs.size());
-      posSample = &(startPoses[r]);
-    }
-    else if(hintPosesProb > 0 && rand.nextBool(hintPosesProb)) {
-      testAssert(hintPoses.size() > 0);
-      size_t r = rand.nextIndexCumulative(hintPosCumProbs.data(),hintPosCumProbs.size());
-      assert(r < hintPosCumProbs.size());
-      posSample = &(hintPoses[r]);
-    }
-  }
-
+  const Sgf::PositionSample* posSample = startPosSample != NULL ? startPosSample : sampleStartOrHint();
   if(posSample != NULL) {
     const Sgf::PositionSample& startPos = *posSample;
     int encorePhase = 0;
@@ -724,18 +782,7 @@ void GameInitializer::createGameSharedUnsynchronized(
   }
 
   double asymmetricProb = (extraBlackAndKomi.extraBlack > 0) ? playSettings.handicapAsymmetricPlayoutProb : playSettings.normalAsymmetricPlayoutProb;
-  if(asymmetricProb > 0 && rand.nextBool(asymmetricProb)) {
-    testAssert(playSettings.maxAsymmetricRatio >= 1.0);
-    double maxNumDoublings = log(playSettings.maxAsymmetricRatio) / log(2.0);
-    double numDoublings = rand.nextDouble(maxNumDoublings);
-    if(extraBlackAndKomi.extraBlack > 0 || rand.nextBool(0.5)) {
-      otherGameProps.playoutDoublingAdvantagePla = C_WHITE;
-      otherGameProps.playoutDoublingAdvantage = numDoublings;
-    }
-    else {
-      otherGameProps.playoutDoublingAdvantagePla = C_BLACK;
-      otherGameProps.playoutDoublingAdvantage = numDoublings;
-    }
+  if(chooseAsymmetricPlayouts(asymmetricProb,playSettings.maxAsymmetricRatio,extraBlackAndKomi.extraBlack > 0,rand,otherGameProps)) {
     makeGameFairProb = std::max(makeGameFairProb,playSettings.minAsymmetricCompensateKomiProb);
   }
 
@@ -752,6 +799,8 @@ void GameInitializer::createGameSharedUnsynchronized(
 }
 
 //----------------------------------------------------------------------------------------------------------
+
+#endif
 
 MatchPairer::MatchPairer(
   ConfigParser& cfg,
@@ -783,6 +832,14 @@ MatchPairer::MatchPairer(
   if(matchupsPerRound.size() > 0xFFFFFF)
     throw StringError("MatchPairer: too many matchups");
 
+#ifdef KATAHEX
+  for(int i = 0; i<numBots; i++) {
+    const string key = "blackPriority" + Global::intToString(i);
+    blackPriority.push_back(cfg.contains(key) ? cfg.getInt(key) : 0);
+  }
+  if(cfg.contains("matchRepFactor"))
+    matchRepFactor = cfg.getInt("matchRepFactor",1,100000);
+#endif
   logGamesEvery = cfg.getInt64("logGamesEvery",1,1000000);
 }
 
@@ -821,6 +878,10 @@ bool MatchPairer::getMatchup(
   }
 
   pair<int,int> matchup = getMatchupPairUnsynchronized();
+#ifdef KATAHEX
+  if(blackPriority[matchup.first] < blackPriority[matchup.second])
+    std::swap(matchup.first,matchup.second);
+#endif
 
   botSpecB.botIdx = matchup.first;
   botSpecB.botName = botNames[matchup.first];
@@ -840,20 +901,30 @@ pair<int,int> MatchPairer::getMatchupPairUnsynchronized() {
     if(numBots == 0)
       throw StringError("MatchPairer::getMatchupPairUnsynchronized: no bots to match up");
 
-    //Append all matches for the next round
-    nextMatchups.clear();
-    nextMatchups.insert(nextMatchups.begin(), matchupsPerRound.begin(), matchupsPerRound.end());
-
-    //Shuffle
-    for(int i = (int)nextMatchups.size()-1; i >= 1; i--) {
-      int j = (int)rand.nextUInt(i+1);
-      pair<int,int> tmp = nextMatchups[i];
-      nextMatchups[i] = nextMatchups[j];
-      nextMatchups[j] = tmp;
+#ifdef KATAHEX
+    //Shuffle pairs, keeping the two color assignments adjacent.
+    shuffleMatchups(matchupsPerRound,rand);
+    for(auto pair: matchupsPerRound) {
+      if(rand.nextBool(0.5))
+        std::swap(pair.first,pair.second);
+      nextMatchups.push_back(pair);
+      nextMatchups.emplace_back(pair.second,pair.first);
     }
+#else
+    nextMatchups = matchupsPerRound;
+    shuffleMatchups(nextMatchups,rand);
+#endif
   }
 
   pair<int,int> matchup = nextMatchups.back();
+#ifdef KATAHEX
+  // Alternate colors on repetitions before advancing to the next pairing.
+  if(repsOfLastMatchup % 2 == 1)
+    std::swap(matchup.first,matchup.second);
+  if(++repsOfLastMatchup < matchRepFactor)
+    return matchup;
+  repsOfLastMatchup = 0;
+#endif
   nextMatchups.pop_back();
 
   return matchup;
@@ -914,21 +985,10 @@ static Loc chooseRandomForkingMove(const NNOutput* nnOutput, const Board& board,
     return PlayUtils::chooseRandomLegalMove(board, hist, pla, gameRand, banMove);
 }
 
-void Play::extractPolicyTarget(
-  vector<PolicyTargetMove>& buf,
-  const Search* toMoveBot,
-  const SearchNode* node,
-  vector<Loc>& locsBuf,
-  vector<double>& playSelectionValuesBuf,
-  bool allowDirectPolicyMoves
+static void appendPolicyTarget(
+  vector<PolicyTargetMove>& buf, const Search* toMoveBot,
+  const vector<Loc>& locsBuf, const vector<double>& playSelectionValuesBuf
 ) {
-  double scaleMaxToAtLeast = 10.0;
-
-  testAssert(node != NULL);
-  testAssert(!toMoveBot->searchParams.rootSymmetryPruning);
-  bool success = toMoveBot->getPlaySelectionValues(*node,locsBuf,playSelectionValuesBuf,NULL,scaleMaxToAtLeast,allowDirectPolicyMoves);
-  testAssert(success);
-
   testAssert(locsBuf.size() == playSelectionValuesBuf.size());
   testAssert(locsBuf.size() <= toMoveBot->rootBoard.x_size * toMoveBot->rootBoard.y_size + 1);
 
@@ -960,9 +1020,52 @@ static void extractValueTargets(ValueTargets& buf, const Search* toMoveBot, cons
   buf.win = (float)values.winValue;
   buf.loss = (float)values.lossValue;
   buf.noResult = (float)values.noResultValue;
+#ifndef KATAHEX
   buf.score = (float)values.expectedScore;
+#endif
 }
 
+void Play::extractPolicyTarget(
+  vector<PolicyTargetMove>& buf,
+  const Search* toMoveBot,
+  const SearchNode* node,
+  vector<Loc>& locsBuf,
+  vector<double>& playSelectionValuesBuf,
+  bool allowDirectPolicyMoves
+) {
+  double scaleMaxToAtLeast = 10.0;
+
+#ifdef KATAHEX
+  assert(node != NULL);
+  assert(!toMoveBot->searchParams.rootSymmetryPruning);
+#else
+  testAssert(node != NULL);
+  testAssert(!toMoveBot->searchParams.rootSymmetryPruning);
+#endif
+  bool success = toMoveBot->getPlaySelectionValues(*node,locsBuf,playSelectionValuesBuf,NULL,scaleMaxToAtLeast,allowDirectPolicyMoves);
+#ifdef KATAHEX
+  assert(success);
+  (void)success;
+#else
+  testAssert(success);
+#endif
+  appendPolicyTarget(buf,toMoveBot,locsBuf,playSelectionValuesBuf);
+}
+
+#ifdef KATAHEX
+static void extractSearchTargets(
+  SearchTargets& targets,
+  const Search* toMoveBot,
+  vector<Loc>& locsBuf,
+  vector<double>& playSelectionValuesBuf
+) {
+  Play::extractPolicyTarget(targets.policy,toMoveBot,toMoveBot->rootNode,locsBuf,playSelectionValuesBuf,false);
+  bool success = toMoveBot->getPolicySurpriseAndEntropy(targets.policySurprise,targets.searchEntropy,targets.policyEntropy);
+  assert(success);
+  (void)success;
+  targets.unreducedNumVisits = toMoveBot->getRootVisits();
+}
+#else
 static void extractQValueTargets(
   vector<QValueTargetMove>& buf,
   const Search* toMoveBot,
@@ -994,9 +1097,15 @@ static void extractQValueTargets(
   }
 }
 
-static NNRawStats computeNNRawStats(const Search* bot, const Board& board, const BoardHistory& hist, Player pla) {
-  NNResultBuf buf;
+#endif
+
+static void evaluateRaw(const Search* bot, const Board& board, const BoardHistory& hist, Player pla, NNResultBuf& buf) {
   MiscNNInputParams nnInputParams;
+#ifdef KATAHEX
+  nnInputParams.policyLocalFocusDist = bot->searchParams.policyLocalFocusDist;
+  nnInputParams.policyLocalFocusPow = bot->searchParams.policyLocalFocusPow;
+  bot->nnEvaluator->evaluate(board,hist,pla,nnInputParams,buf,false);
+#else
   nnInputParams.drawEquivalentWinsForWhite = bot->searchParams.drawEquivalentWinsForWhite;
   //Featurize the way this bot's own searches would, even if the passed history differs.
   nnInputParams.passAliveSuicideRulesOverride =
@@ -1004,11 +1113,19 @@ static NNRawStats computeNNRawStats(const Search* bot, const Board& board, const
   nnInputParams.excludeTerritoryAdjAtariOverride =
     Search::resolveExcludeTerritoryAdjacentToAtari(bot->searchParams, bot->nnEvaluator) ? 1 : 0;
   bot->nnEvaluator->evaluate(board,hist,pla,nnInputParams,buf,false,false);
+#endif
+}
+
+static NNRawStats computeNNRawStats(const Search* bot, const Board& board, const BoardHistory& hist, Player pla) {
+  NNResultBuf buf;
+  evaluateRaw(bot,board,hist,pla,buf);
   NNOutput& nnOutput = *(buf.result);
 
   NNRawStats nnRawStats;
   nnRawStats.whiteWinLoss = nnOutput.whiteWinProb - nnOutput.whiteLossProb;
+#ifndef KATAHEX
   nnRawStats.whiteScoreMean = nnOutput.whiteScoreMean;
+#endif
   {
     double entropy = 0.0;
     int policySize = NNPos::getPolicySize(nnOutput.nnXLen,nnOutput.nnYLen);
@@ -1022,6 +1139,7 @@ static NNRawStats computeNNRawStats(const Search* bot, const Board& board, const
   return nnRawStats;
 }
 
+#ifndef KATAHEX
 //One turn's worth of the per-turn training targets and stats recorded for selfplay training data, extracted
 //from the search a bot just completed on a position. Extracted both for every turn during the game and when
 //reanalyzing a position after the game - if adding a new per-turn target, make sure both get it.
@@ -1152,12 +1270,14 @@ static void recordTreePositionsRec(
 static void recordTreePositions(
   FinishedGameData* gameData,
   const Board& board, const BoardHistory& hist, Player pla,
-  const Search* toMoveBot,
-  int64_t minVisitsAtNode, float recordTreeTargetWeight,
-  int numNeuralNetChangesSoFar,
+  const Search* toMoveBot, const PlaySettings& settings,
   vector<Loc>& locsBuf, vector<double>& playSelectionValuesBuf,
   Loc excludeLoc0, Loc excludeLoc1
 ) {
+  if(!settings.recordTreePositions || !(settings.recordTreeTargetWeight > 0.0f))
+    return;
+  if(settings.recordTreeTargetWeight > 1.0f)
+    throw StringError("playSettings.recordTreeTargetWeight > 1.0f");
   testAssert(toMoveBot->rootBoard.pos_hash == board.pos_hash);
   testAssert(toMoveBot->rootHistory.moveHistory.size() == hist.moveHistory.size());
   testAssert(toMoveBot->rootPla == pla);
@@ -1169,13 +1289,183 @@ static void recordTreePositions(
     board,hist,pla,
     toMoveBot,
     toMoveBot->rootNode, 0, maxDepth, true, true,
-    minVisitsAtNode, recordTreeTargetWeight,
-    numNeuralNetChangesSoFar,
+    settings.recordTreeThreshold,settings.recordTreeTargetWeight,
+    (int)gameData->changedNeuralNets.size(),
     locsBuf,playSelectionValuesBuf,
     excludeLoc0,excludeLoc1
   );
 }
+#endif
 
+// The callback may release the old evaluator. Replace both bots' references before resuming play.
+// The game's adjudication rules stay fixed even when the new evaluator uses different input features.
+static void maybeSwitchModel(
+  Search* botB, Search* botW, MatchPairer::BotSpec& botSpecB, MatchPairer::BotSpec& botSpecW,
+  const std::function<NNEvaluator*()>& checkForNewNNEval, Rand& gameRand, FinishedGameData& gameData, int nextTurnIdx
+) {
+  if(!checkForNewNNEval || !gameRand.nextBool(0.1))
+    return;
+  NNEvaluator* newNNEval = checkForNewNNEval();
+  if(newNNEval == NULL)
+    return;
+  botB->setNNEval(newNNEval);
+  if(botW != botB)
+    botW->setNNEval(newNNEval);
+  botSpecB.nnEval = newNNEval;
+  botSpecW.nnEval = newNNEval;
+#ifdef KATAHEX
+  gameData.changedNeuralNets.emplace_back(newNNEval->getModelName(),nextTurnIdx);
+#else
+  gameData.changedNeuralNets.emplace_back(new ChangedNeuralNet(newNNEval->getModelName(),nextTurnIdx));
+#endif
+}
+
+static void playMove(Search* botB, Search* botW, Board& board, BoardHistory& hist, Loc loc, Player pla) {
+  testAssert(botB->makeMove(loc,pla));
+  if(botW != botB)
+    testAssert(botW->makeMove(loc,pla));
+  testAssert(hist.isLegal(board,loc,pla));
+#ifdef KATAHEX
+  hist.makeBoardMoveAssumeLegal(board,loc,pla);
+#else
+  hist.makeBoardMoveAssumeLegal(board,loc,pla,NULL);
+#endif
+}
+
+static bool stopRequested(const WaitableFlag* shouldPause, const std::function<bool()>& shouldStop) {
+  if(shouldPause != nullptr)
+    shouldPause->waitUntilFalse();
+  return shouldStop && shouldStop();
+}
+
+template<typename RunSearch>
+static Loc searchMove(FinishedGameData& data, Player pla, ClockTimer& timer, bool recordTime, RunSearch run) {
+  double start = recordTime ? timer.getSeconds() : 0.0;
+  Loc loc = run();
+  if(recordTime)
+    (pla == P_BLACK ? data.bTimeUsed : data.wTimeUsed) += timer.getSeconds() - start;
+  (pla == P_BLACK ? data.bMoveCount : data.wMoveCount)++;
+  return loc;
+}
+
+static float resolveWeight(Rand& gameRand, float weight) {
+  if(weight <= 0)
+    weight = 0;
+  float floored = floor(weight);
+  return gameRand.nextBool(weight - floored) ? floored + 1 : floored;
+}
+
+static void advanceSidePosition(SidePosition& sp, Loc loc) {
+#ifdef KATAHEX
+  sp.hist.makeBoardMoveAssumeLegal(sp.board,loc,sp.pla);
+#else
+  sp.hist.makeBoardMoveAssumeLegal(sp.board,loc,sp.pla,NULL);
+#endif
+  sp.pla = getOpp(sp.pla);
+}
+
+static Loc queueSidePosition(
+  FinishedGameData& data, vector<std::unique_ptr<SidePosition>>& queue,
+  const Board& board, const BoardHistory& hist, Player pla, Loc loc, Search* bot,
+  const PlaySettings& settings, Rand& gameRand
+) {
+  Loc forkLoc = Board::NULL_LOC;
+  if(settings.sidePositionProb > 0.0 && gameRand.nextBool(settings.sidePositionProb)) {
+    testAssert(bot->rootNode != NULL);
+    const NNOutput* nnOutput = bot->rootNode->getNNOutput();
+    testAssert(nnOutput != NULL);
+    forkLoc = chooseRandomForkingMove(nnOutput,board,hist,pla,gameRand,loc);
+    if(forkLoc != Board::NULL_LOC) {
+      auto sp = std::make_unique<SidePosition>(board,hist,pla,(int)data.changedNeuralNets.size());
+      advanceSidePosition(*sp,forkLoc);
+      if(!sp->hist.isGameFinished)
+        queue.push_back(std::move(sp));
+    }
+  }
+  return forkLoc;
+}
+
+#ifndef KATAHEX
+static void runScoreCenterPreSearch(Search* bot, Player pla, const PlaySettings& playSettings);
+#endif
+
+static void searchSidePositions(
+  FinishedGameData& data, vector<std::unique_ptr<SidePosition>>& queue,
+  Search* botB, Search* botW, const PlaySettings& settings, Logger& logger, Rand& gameRand,
+  vector<Loc>& locsBuf, vector<double>& playSelectionValuesBuf,
+  const WaitableFlag* shouldPause, const std::function<bool()>& shouldStop,
+  const std::function<void(int)>& maybeCheckForNewNNEval
+) {
+  NNResultBuf nnResultBuf;
+  // A continuation can append to the queue. Keep a pointer to the position, not a reference to its slot.
+  for(size_t i = 0; i < queue.size(); i++) {
+    if(stopRequested(shouldPause,shouldStop)) {
+      queue[i].reset();
+      continue;
+    }
+    SidePosition* sp = queue[i].get();
+    Search* bot = sp->pla == P_BLACK ? botB : botW;
+    bot->setPosition(sp->pla,sp->board,sp->hist);
+#ifndef KATAHEX
+    testAssert(bot->searchParams.playoutDoublingAdvantage == 0.0);
+    testAssert(bot->searchParams.playoutDoublingAdvantagePla == C_EMPTY);
+    sp->playoutDoublingAdvantagePla = C_EMPTY;
+    sp->playoutDoublingAdvantage = 0.0;
+    runScoreCenterPreSearch(bot,sp->pla,settings);
+#endif
+    Loc responseLoc = bot->runWholeSearchAndGetMove(sp->pla);
+#ifdef KATAHEX
+    extractSearchTargets(sp->targets,bot,locsBuf,playSelectionValuesBuf);
+    extractValueTargets(sp->whiteValueTargets,bot,bot->rootNode);
+    sp->targets.nnRawStats = computeNNRawStats(bot,sp->board,sp->hist,sp->pla);
+#else
+    Play::extractPolicyTarget(sp->policyTarget,bot,bot->rootNode,locsBuf,playSelectionValuesBuf,false);
+    extractValueTargets(sp->whiteValueTargets,bot,bot->rootNode);
+    extractQValueTargets(sp->whiteQValueTargets.targets,bot,bot->rootNode);
+    bool success = bot->getPolicySurpriseAndEntropy(sp->policySurprise,sp->searchEntropy,sp->policyEntropy);
+    testAssert(success);
+    sp->nnRawStats = computeNNRawStats(bot,sp->board,sp->hist,sp->pla);
+    sp->targetWeight = 1.0f;
+    sp->unreducedNumVisits = bot->getRootVisits();
+#endif
+    sp->numNeuralNetChangesSoFar = (int)data.changedNeuralNets.size();
+#ifdef KATAHEX
+    data.sidePositions.push_back(std::move(queue[i]));
+#else
+    data.sidePositions.push_back(sp);
+    queue[i].release();
+    recordTreePositions(
+      &data,sp->board,sp->hist,sp->pla,bot,settings,locsBuf,playSelectionValuesBuf,Board::NULL_LOC,Board::NULL_LOC
+    );
+#endif
+
+    // Occasionally sample another unusual move after the reply.
+    if(gameRand.nextBool(0.25)) {
+      if(responseLoc == Board::NULL_LOC || !sp->hist.isLegal(sp->board,responseLoc,sp->pla))
+        failIllegalMove(bot,logger,sp->board,responseLoc);
+
+      auto next = std::make_unique<SidePosition>(sp->board,sp->hist,sp->pla,(int)data.changedNeuralNets.size());
+      advanceSidePosition(*next,responseLoc);
+      if(!next->hist.isGameFinished) {
+        Search* nextBot = next->pla == P_BLACK ? botB : botW;
+        evaluateRaw(nextBot,next->board,next->hist,next->pla,nnResultBuf);
+        Loc forkLoc = chooseRandomForkingMove(nnResultBuf.result.get(),next->board,next->hist,next->pla,gameRand,Board::NULL_LOC);
+        if(forkLoc != Board::NULL_LOC) {
+          advanceSidePosition(*next,forkLoc);
+          if(!next->hist.isGameFinished)
+            queue.push_back(std::move(next));
+        }
+      }
+    }
+
+    testAssert(data.endHist.moveHistory.size() < 0x1FFFffff);
+    maybeCheckForNewNNEval((int)data.endHist.moveHistory.size());
+  }
+}
+
+#ifdef KATAHEX
+#include "../../games/program/play.inc"
+#else
 
 struct SearchLimitsThisMove {
   bool doAlterVisitsPlayouts;
@@ -1550,9 +1840,7 @@ static void reanalyzeCheapSearchPositions(
   for(int turnAfterStart = 0; turnAfterStart<numMoves && whichIdx < turnsToReanalyze.size(); turnAfterStart++) {
     if(turnAfterStart == turnsToReanalyze[whichIdx]) {
       whichIdx += 1;
-      if(shouldPause != nullptr)
-        shouldPause->waitUntilFalse();
-      if(shouldStop != nullptr && shouldStop())
+      if(stopRequested(shouldPause,shouldStop))
         break;
 
       Search* toMoveBot = pla == P_BLACK ? botB : botW;
@@ -1825,27 +2113,8 @@ FinishedGameData* Play::runGame(
   //In selfplay, record all the policy maps and evals and such as well for training data
   bool recordFullData = playSettings.forSelfPlay;
 
-  //NOTE: that checkForNewNNEval might also cause the old nnEval to be invalidated and freed. This is okay since the only
-  //references we both hold on to and use are the ones inside the bots here, and we replace the ones in the botSpecs.
-  //We should NOT ever store an nnEval separately from these.
-  auto maybeCheckForNewNNEval = [&botB,&botW,&botSpecB,&botSpecW,&checkForNewNNEval,&gameRand,&gameData](int nextTurnIdx) {
-    //Check if we got a new nnEval, with some probability.
-    //Randomized and low-probability so as to reduce contention in checking, while still probably happening in a timely manner.
-    //NOTE: swapping the nnEval mid-game re-resolves each bot's alwaysComputePassAliveUnderSuicideRules mode
-    //(via Search::setNNEval), but the game-level hist deliberately KEEPS the mode stamped at the start of the
-    //game - re-adjudicating a game under a different mode than it started with would be worse than letting
-    //the searches briefly disagree with the game-level adjudication for the remainder of this one game.
-    if(checkForNewNNEval != nullptr && gameRand.nextBool(0.1)) {
-      NNEvaluator* newNNEval = checkForNewNNEval();
-      if(newNNEval != NULL) {
-        botB->setNNEval(newNNEval);
-        if(botW != botB)
-          botW->setNNEval(newNNEval);
-        botSpecB.nnEval = newNNEval;
-        botSpecW.nnEval = newNNEval;
-        gameData->changedNeuralNets.emplace_back(new ChangedNeuralNet(newNNEval->getModelName(),nextTurnIdx));
-      }
-    }
+  auto maybeCheckForNewNNEval = [&](int nextTurnIdx) {
+    maybeSwitchModel(botB,botW,botSpecB,botSpecW,checkForNewNNEval,gameRand,*gameData,nextTurnIdx);
   };
 
   if(playSettings.initGamesWithPolicy && otherGameProps.allowPolicyInit && !hist.isGameFinished) {
@@ -1941,7 +2210,7 @@ FinishedGameData* Play::runGame(
   vector<Loc> locsBuf;
   vector<double> playSelectionValuesBuf;
 
-  vector<SidePosition*> sidePositionsToSearch;
+  vector<std::unique_ptr<SidePosition>> sidePositionsToSearch;
 
   const bool useDynamicSelfKomi = playSettings.dynamicSelfKomiBonusMin != 0.0 || playSettings.dynamicSelfKomiBonusMax != 0.0;
   vector<double> historicalMctsWinLossValues;
@@ -1958,9 +2227,7 @@ FinishedGameData* Play::runGame(
       hist.endGameIfAllPassAlive(board);
     if(hist.isGameFinished)
       break;
-    if(shouldPause != nullptr)
-      shouldPause->waitUntilFalse();
-    if(shouldStop != nullptr && shouldStop())
+    if(stopRequested(shouldPause,shouldStop))
       break;
 
     Search* toMoveBot = pla == P_BLACK ? botB : botW;
@@ -1989,24 +2256,9 @@ FinishedGameData* Play::runGame(
       toMoveBot, pla, playSettings, gameRand, historicalMctsWinLossValues, historicalMctsWinLossValues.size(),
       clearBotBeforeSearch, otherGameProps, false
     );
-    Loc loc;
-    if(playSettings.recordTimePerMove) {
-      double t0 = timer.getSeconds();
-      loc = runBotWithLimits(toMoveBot, pla, playSettings, limits);
-      double t1 = timer.getSeconds();
-      if(pla == P_BLACK)
-        gameData->bTimeUsed += t1-t0;
-      else
-        gameData->wTimeUsed += t1-t0;
-    }
-    else {
-      loc = runBotWithLimits(toMoveBot, pla, playSettings, limits);
-    }
-
-    if(pla == P_BLACK)
-      gameData->bMoveCount += 1;
-    else
-      gameData->wMoveCount += 1;
+    Loc loc = searchMove(*gameData,pla,timer,playSettings.recordTimePerMove,[&]() {
+      return runBotWithLimits(toMoveBot,pla,playSettings,limits);
+    });
 
     if(loc == Board::NULL_LOC || !toMoveBot->isLegalStrict(loc,pla))
       failIllegalMove(toMoveBot,logger,board,loc);
@@ -2042,39 +2294,10 @@ FinishedGameData* Play::runGame(
       gameData->reanalysisByTurn.emplace_back();
       wasCheapSearchByTurn.push_back(limits.isCheapSearch);
 
-      //Occasionally fork off some positions to evaluate
-      Loc sidePositionForkLoc = Board::NULL_LOC;
-      if(playSettings.sidePositionProb > 0.0 && gameRand.nextBool(playSettings.sidePositionProb)) {
-        testAssert(toMoveBot->rootNode != NULL);
-        const NNOutput* nnOutput = toMoveBot->rootNode->getNNOutput();
-        testAssert(nnOutput != NULL);
-        Loc banMove = loc;
-        sidePositionForkLoc = chooseRandomForkingMove(nnOutput, board, hist, pla, gameRand, banMove);
-        if(sidePositionForkLoc != Board::NULL_LOC) {
-          SidePosition* sp = new SidePosition(board,hist,pla,(int)gameData->changedNeuralNets.size());
-          sp->hist.makeBoardMoveAssumeLegal(sp->board,sidePositionForkLoc,sp->pla,NULL);
-          sp->pla = getOpp(sp->pla);
-          if(sp->hist.isGameFinished) delete sp;
-          else sidePositionsToSearch.push_back(sp);
-        }
-      }
-
-      //If enabled, also record subtree positions from the search as training positions. Not in asymmetric games, since
-      //these positions are written as side positions without playout doubling advantage, but the search used it.
-      if(playSettings.recordTreePositions && playSettings.recordTreeTargetWeight > 0.0f && otherGameProps.playoutDoublingAdvantage == 0.0) {
-        if(playSettings.recordTreeTargetWeight > 1.0f)
-          throw StringError("playSettings.recordTreeTargetWeight > 1.0f");
-
-        recordTreePositions(
-          gameData,
-          board,hist,pla,
-          toMoveBot,
-          playSettings.recordTreeThreshold,playSettings.recordTreeTargetWeight,
-          (int)gameData->changedNeuralNets.size(),
-          locsBuf,playSelectionValuesBuf,
-          loc,sidePositionForkLoc
-        );
-      }
+      Loc forkLoc = queueSidePosition(*gameData,sidePositionsToSearch,board,hist,pla,loc,toMoveBot,playSettings,gameRand);
+      // Side rows omit the playout advantage, so only take subtrees from symmetric searches.
+      if(otherGameProps.playoutDoublingAdvantage == 0.0)
+        recordTreePositions(gameData,board,hist,pla,toMoveBot,playSettings,locsBuf,playSelectionValuesBuf,loc,forkLoc);
     }
 
     if(playSettings.allowResignation || playSettings.reduceVisits || useDynamicSelfKomi) {
@@ -2087,18 +2310,7 @@ FinishedGameData* Play::runGame(
     if(onEachMove != nullptr)
       onEachMove(board,hist,pla,loc,historicalMctsWinLossValues,historicalMctsLeads,historicalMctsScoreStdevs,toMoveBot);
 
-    //Finally, make the move on the bots
-    bool suc;
-    suc = botB->makeMove(loc,pla);
-    testAssert(suc);
-    if(botB != botW) {
-      suc = botW->makeMove(loc,pla);
-      testAssert(suc);
-    }
-
-    //And make the move on our copy of the board
-    testAssert(hist.isLegal(board,loc,pla));
-    hist.makeBoardMoveAssumeLegal(board,loc,pla,NULL);
+    playMove(botB,botW,board,hist,loc,pla);
 
     //Check for resignation
     if(playSettings.allowResignation && historicalMctsWinLossValues.size() >= playSettings.resignConsecTurns) {
@@ -2108,22 +2320,7 @@ FinishedGameData* Play::runGame(
         if(playSettings.resignThreshold > 0 || std::isnan(playSettings.resignThreshold))
           throw StringError("playSettings.resignThreshold > 0 || std::isnan(playSettings.resignThreshold)");
 
-        bool shouldResign = true;
-        for(int j = 0; j<playSettings.resignConsecTurns; j++) {
-          double winLossValue = historicalMctsWinLossValues[historicalMctsWinLossValues.size()-j-1];
-          Player resignPlayerThisTurn = C_EMPTY;
-          if(winLossValue < playSettings.resignThreshold)
-            resignPlayerThisTurn = P_WHITE;
-          else if(winLossValue > -playSettings.resignThreshold)
-            resignPlayerThisTurn = P_BLACK;
-
-          if(resignPlayerThisTurn != pla) {
-            shouldResign = false;
-            break;
-          }
-        }
-
-        if(shouldResign)
+        if(PlayUtils::shouldResign(pla,historicalMctsWinLossValues,playSettings.resignThreshold,playSettings.resignConsecTurns))
           hist.setWinnerByResignation(getOpp(pla));
       }
     }
@@ -2363,102 +2560,10 @@ FinishedGameData* Play::runGame(
       }
     }
 
-    //Also evaluate all the side positions as well that we queued up to be searched
-    NNResultBuf nnResultBuf;
-    for(int i = 0; i<sidePositionsToSearch.size(); i++) {
-      SidePosition* sp = sidePositionsToSearch[i];
-
-      if(shouldPause != nullptr)
-        shouldPause->waitUntilFalse();
-      if(shouldStop != nullptr && shouldStop()) {
-        delete sp;
-        continue;
-      }
-
-      Search* toMoveBot = sp->pla == P_BLACK ? botB : botW;
-      toMoveBot->setPosition(sp->pla,sp->board,sp->hist);
-      //We do NOT apply playoutDoublingAdvantage here. If changing this, note that it is coordinated with train data writing
-      //not using playoutDoublingAdvantage for these rows too.
-      testAssert(toMoveBot->searchParams.playoutDoublingAdvantage == 0.0);
-      testAssert(toMoveBot->searchParams.playoutDoublingAdvantagePla == C_EMPTY);
-      sp->playoutDoublingAdvantagePla = C_EMPTY;
-      sp->playoutDoublingAdvantage = 0.0;
-      //setPosition cleared the tree, so do the same pre-search as for searches in the game itself.
-      runScoreCenterPreSearch(toMoveBot, sp->pla, playSettings);
-      Loc responseLoc = toMoveBot->runWholeSearchAndGetMove(sp->pla);
-
-      Play::extractPolicyTarget(sp->policyTarget, toMoveBot, toMoveBot->rootNode, locsBuf, playSelectionValuesBuf, false);
-      extractValueTargets(sp->whiteValueTargets, toMoveBot, toMoveBot->rootNode);
-      extractQValueTargets(sp->whiteQValueTargets.targets, toMoveBot, toMoveBot->rootNode);
-
-      double policySurprise = 0.0, policyEntropy = 0.0, searchEntropy = 0.0;
-      bool success = toMoveBot->getPolicySurpriseAndEntropy(policySurprise, searchEntropy, policyEntropy);
-      testAssert(success);
-      (void)success; //Avoid warning when asserts are disabled
-      sp->policySurprise = policySurprise;
-      sp->policyEntropy = policyEntropy;
-      sp->searchEntropy = searchEntropy;
-
-      sp->nnRawStats = computeNNRawStats(toMoveBot, sp->board, sp->hist, sp->pla);
-      sp->targetWeight = 1.0f;
-      sp->unreducedNumVisits = toMoveBot->getRootVisits();
-      sp->numNeuralNetChangesSoFar = (int)gameData->changedNeuralNets.size();
-
-      gameData->sidePositions.push_back(sp);
-
-      //If enabled, also record subtree positions from the search as training positions
-      if(playSettings.recordTreePositions && playSettings.recordTreeTargetWeight > 0.0f) {
-        if(playSettings.recordTreeTargetWeight > 1.0f)
-          throw StringError("playSettings.recordTreeTargetWeight > 1.0f");
-        recordTreePositions(
-          gameData,
-          sp->board,sp->hist,sp->pla,
-          toMoveBot,
-          playSettings.recordTreeThreshold,playSettings.recordTreeTargetWeight,
-          (int)gameData->changedNeuralNets.size(),
-          locsBuf,playSelectionValuesBuf,
-          Board::NULL_LOC, Board::NULL_LOC
-        );
-      }
-
-      //Occasionally continue the fork a second move or more, to provide some situations where the opponent has played "weird" moves not
-      //only on the most immediate turn, but rather the turns before.
-      if(gameRand.nextBool(0.25)) {
-        if(responseLoc == Board::NULL_LOC || !sp->hist.isLegal(sp->board,responseLoc,sp->pla))
-          failIllegalMove(toMoveBot,logger,sp->board,responseLoc);
-
-        SidePosition* sp2 = new SidePosition(sp->board,sp->hist,sp->pla,(int)gameData->changedNeuralNets.size());
-        sp2->hist.makeBoardMoveAssumeLegal(sp2->board,responseLoc,sp2->pla,NULL);
-        sp2->pla = getOpp(sp2->pla);
-        if(sp2->hist.isGameFinished)
-          delete sp2;
-        else {
-          Search* toMoveBot2 = sp2->pla == P_BLACK ? botB : botW;
-          MiscNNInputParams nnInputParams;
-          nnInputParams.drawEquivalentWinsForWhite = toMoveBot2->searchParams.drawEquivalentWinsForWhite;
-          //Featurize the way this bot's own searches would, even if the game-level history differs.
-          nnInputParams.passAliveSuicideRulesOverride =
-            Search::resolveAlwaysComputePassAliveUnderSuicideRules(toMoveBot2->searchParams, toMoveBot2->nnEvaluator) ? 1 : 0;
-          nnInputParams.excludeTerritoryAdjAtariOverride =
-            Search::resolveExcludeTerritoryAdjacentToAtari(toMoveBot2->searchParams, toMoveBot2->nnEvaluator) ? 1 : 0;
-          toMoveBot2->nnEvaluator->evaluate(
-            sp2->board,sp2->hist,sp2->pla,nnInputParams,
-            nnResultBuf,false,false
-          );
-          Loc banMove = Board::NULL_LOC;
-          Loc forkLoc = chooseRandomForkingMove(nnResultBuf.result.get(), sp2->board, sp2->hist, sp2->pla, gameRand, banMove);
-          if(forkLoc != Board::NULL_LOC) {
-            sp2->hist.makeBoardMoveAssumeLegal(sp2->board,forkLoc,sp2->pla,NULL);
-            sp2->pla = getOpp(sp2->pla);
-            if(sp2->hist.isGameFinished) delete sp2;
-            else sidePositionsToSearch.push_back(sp2);
-          }
-        }
-      }
-
-      testAssert(gameData->endHist.moveHistory.size() < 0x1FFFffff);
-      maybeCheckForNewNNEval((int)gameData->endHist.moveHistory.size());
-    }
+    searchSidePositions(
+      *gameData,sidePositionsToSearch,botB,botW,playSettings,logger,gameRand,locsBuf,playSelectionValuesBuf,
+      shouldPause,shouldStop,maybeCheckForNewNNEval
+    );
 
     if(playSettings.scaleDataWeight != 1.0) {
       for(int i = 0; i<gameData->targetWeightByTurn.size(); i++)
@@ -2479,18 +2584,10 @@ FinishedGameData* Play::runGame(
     //Resolve probabilistic weights of things
     //Do this right now so that if something isn't included at all, we can skip some work, like lead estmation.
     if(!playSettings.noResolveTargetWeights) {
-      auto resolveWeight = [&gameRand](float weight){
-        if(weight <= 0) weight = 0;
-        float floored = floor(weight);
-        float excess = weight - floored;
-        weight = gameRand.nextBool(excess) ? floored+1 : floored;
-        return weight;
-      };
-
       for(int i = 0; i<gameData->targetWeightByTurn.size(); i++)
-        gameData->targetWeightByTurn[i] = resolveWeight(gameData->targetWeightByTurn[i]);
+        gameData->targetWeightByTurn[i] = resolveWeight(gameRand,gameData->targetWeightByTurn[i]);
       for(int i = 0; i<gameData->sidePositions.size(); i++)
-        gameData->sidePositions[i]->targetWeight = resolveWeight(gameData->sidePositions[i]->targetWeight);
+        gameData->sidePositions[i]->targetWeight = resolveWeight(gameRand,gameData->sidePositions[i]->targetWeight);
     }
 
 
@@ -2516,9 +2613,7 @@ FinishedGameData* Play::runGame(
            //Or if the actual game ended in no result
            !(gameData->endHist.isGameFinished && gameData->endHist.isNoResult)
         ) {
-          if(shouldPause != nullptr)
-            shouldPause->waitUntilFalse();
-          if(shouldStop != nullptr && shouldStop())
+          if(stopRequested(shouldPause,shouldStop))
             break;
 
           gameData->whiteValueTargetsByTurn[turnAfterStart].lead =
@@ -2546,9 +2641,7 @@ FinishedGameData* Play::runGame(
            //Or if the non-side-position actual game ended in no result
            !(gameData->endHist.isGameFinished && gameData->endHist.isNoResult)
         ) {
-          if(shouldPause != nullptr)
-            shouldPause->waitUntilFalse();
-          if(shouldStop != nullptr && shouldStop())
+          if(stopRequested(shouldPause,shouldStop))
             break;
 
           sp->whiteValueTargets.lead =
@@ -3000,3 +3093,4 @@ FinishedGameData* GameRunner::runGame(
 
   return finishedGameData;
 }
+#endif

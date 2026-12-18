@@ -1,10 +1,12 @@
 #include "../search/searchparams.h"
 
+#ifndef KATAHEX
 #include "../core/sha2.h"
 #include "../external/nlohmann_json/json.hpp"
 
 using nlohmann::json;
 
+#endif
 //Default search params
 //The intent is that the are good default guesses for values of the parameters,
 //with deterministic behavior (no noise, no randomization) and no bounds (unbounded time and visits).
@@ -12,12 +14,19 @@ using nlohmann::json;
 //have changed to preserve the behavior of tests.
 SearchParams::SearchParams()
   :winLossUtilityFactor(1.0),
+#ifndef KATAHEX
    staticScoreUtilityFactor(0.3),
    dynamicScoreUtilityFactor(0.0),
    dynamicScoreCenterZeroWeight(0.0),
    dynamicScoreCenterScale(1.0),
+#endif
    noResultUtilityForWhite(0.0),
+#ifdef KATAHEX
+   policyLocalFocusPow(0.0),
+   policyLocalFocusDist(5.0),
+#else
    drawEquivalentWinsForWhite(0.5),
+#endif
    cpuctExploration(1.0),
    cpuctExplorationLog(0.0),
    cpuctExplorationBase(500),
@@ -29,7 +38,9 @@ SearchParams::SearchParams()
    fpuParentWeightByVisitedPolicy(false),
    fpuParentWeightByVisitedPolicyPow(1.0),
    fpuParentWeight(0.0),
+#ifndef KATAHEX
    policyOptimism(0.0),
+#endif
    valueWeightExponent(0.5),
    useNoisePruning(false),
    noisePruneUtilityScale(0.15),
@@ -39,7 +50,9 @@ SearchParams::SearchParams()
    uncertaintyExponent(1.0),
    uncertaintyMaxWeight(8.0),
    useGraphSearch(false),
+#ifndef KATAHEX
    graphSearchRepBound(11),
+#endif
    graphSearchCatchUpLeakProb(0.0),
    //graphSearchCatchUpProp(0.0),
    rootNoiseEnabled(false),
@@ -50,44 +63,61 @@ SearchParams::SearchParams()
    rootFpuReductionMax(0.2),
    rootFpuLossProp(0.0),
    rootNumSymmetriesToSample(1),
+#ifdef KATAHEX
+   rootUseCyclicSymmetries(false),
+#endif
    rootSymmetryPruning(false),
    rootDesiredPerChildVisitsCoeff(0.0),
+#ifndef KATAHEX
    rootPolicyOptimism(0.0),
+#endif
    chosenMoveTemperature(0.0),
    chosenMoveTemperatureEarly(0.0),
    chosenMoveTemperatureHalflife(19),
+#ifndef KATAHEX
    chosenMoveTemperatureOnlyBelowProb(1.0),
+#endif
    chosenMoveSubtract(0.0),
    chosenMovePrune(1.0),
    useLcbForSelection(false),
    lcbStdevs(4.0),
    minVisitPropForLCB(0.05),
    useNonBuggyLcb(false),
+#ifndef KATAHEX
    rootEndingBonusPoints(0.0),
    rootPruneUselessMoves(false),
    conservativePass(false),
    fillDameBeforePass(false),
    avoidMYTDaggerHackPla(C_EMPTY),
+#endif
    wideRootNoise(0.0),
+#ifndef KATAHEX
    enablePassingHacks(false),
    enableMorePassingHacks(false),
    alwaysComputePassAliveUnderSuicideRules(enabled_t::Auto),
    excludeTerritoryAdjacentToAtari(enabled_t::Auto),
+#endif
    playoutDoublingAdvantage(0.0),
    playoutDoublingAdvantagePla(C_EMPTY),
+#ifndef KATAHEX
    visitCapContempt(0),
    visitCapContemptPla(C_EMPTY),
+#endif
    avoidRepeatedPatternUtility(0.0),
    nnPolicyTemperature(1.0f),
+#ifndef KATAHEX
    antiMirror(false),
    ignorePreRootHistory(false),
    ignoreAllHistory(false),
+#endif
    subtreeValueBiasFactor(0.0),
    subtreeValueBiasTableNumShards(65536),
    subtreeValueBiasFreeProp(0.8),
    subtreeValueBiasWeightExponent(0.5),
+#ifndef KATAHEX
    useEvalCache(false),
    evalCacheMinVisits(100),
+#endif
    nodeTableShardsPowerOfTwo(16),
    numVirtualLossesPerThread(3.0),
    numThreads(1),
@@ -99,8 +129,10 @@ SearchParams::SearchParams()
    maxPlayoutsPondering(((int64_t)1) << 50),
    maxTimePondering(1.0e20),
    lagBuffer(0.0),
+#ifndef KATAHEX
    searchFactorAfterOnePass(1.0),
    searchFactorAfterTwoPass(1.0),
+#endif
    treeReuseCarryOverTimeFactor(0.0),
    overallocateTimeFactor(1.0),
    midgameTimeFactor(1.0),
@@ -110,6 +142,9 @@ SearchParams::SearchParams()
    obviousMovesPolicyEntropyTolerance(0.30),
    obviousMovesPolicySurpriseTolerance(0.15),
    futileVisitsThreshold(0.0),
+#ifdef KATAHEX
+   finishGameSearchDelayMicroseconds(0)
+#else
    humanSLProfile(),
    humanSLCpuctExploration(1.0),
    humanSLCpuctPermanent(0.0),
@@ -122,11 +157,13 @@ SearchParams::SearchParams()
    humanSLChosenMoveProp(0.0),
    humanSLChosenMoveIgnorePass(false),
    humanSLChosenMovePiklLambda(1000000000.0)
+#endif
 {}
 
 SearchParams::~SearchParams()
 {}
 
+#ifndef KATAHEX
 bool SearchParams::operator==(const SearchParams& other) const {
   return (
     winLossUtilityFactor == other.winLossUtilityFactor &&
@@ -372,10 +409,12 @@ SearchParams SearchParams::basicDecentParams() {
   return params;
 }
 
+#endif
 void SearchParams::failIfParamsDifferOnUnchangeableParameter(const SearchParams& initial, const SearchParams& dynamic) {
   if(dynamic.nodeTableShardsPowerOfTwo != initial.nodeTableShardsPowerOfTwo) {
     throw StringError("Cannot change nodeTableShardsPowerOfTwo after initialization");
   }
+#ifndef KATAHEX
 
   // Analysis engine shares eval cache across multiple analysis threads, so changing/overriding it is awkward.
   if(dynamic.useEvalCache != initial.useEvalCache) {
@@ -384,8 +423,10 @@ void SearchParams::failIfParamsDifferOnUnchangeableParameter(const SearchParams&
   if(dynamic.evalCacheMinVisits != initial.evalCacheMinVisits) {
     throw StringError("Cannot change evalCacheMinVisits after initialization");
   }
+#endif
 }
 
+#ifndef KATAHEX
 json SearchParams::changeableParametersToJson() const {
   json ret;
   ret["winLossUtilityFactor"] = winLossUtilityFactor;
@@ -724,3 +765,4 @@ void SearchParams::printParams(std::ostream& out) const {
   PRINTPARAM(humanSLChosenMovePiklLambda);
 
 }
+#endif

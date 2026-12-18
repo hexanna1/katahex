@@ -61,9 +61,11 @@ def load_checkpoint(checkpoint_file, map_location="cpu"):
 
 def load_model(checkpoint_file, use_swa, device, pos_len=19, verbose=False):
     from ..train.model_pytorch import Model
-    from torch.optim.swa_utils import AveragedModel
+    return load_model_from_state(Model, load_checkpoint(checkpoint_file), checkpoint_file, use_swa, device, pos_len, verbose)
 
-    state_dict = load_checkpoint(checkpoint_file)
+
+def load_model_from_state(model_class, state_dict, checkpoint_file, use_swa, device, pos_len, verbose):
+    from torch.optim.swa_utils import AveragedModel
 
     if "config" in state_dict:
         model_config = state_dict["config"]
@@ -74,7 +76,7 @@ def load_model(checkpoint_file, use_swa, device, pos_len=19, verbose=False):
             model_config = json.load(f)
 
     logging.info(str(model_config))
-    model = Model(model_config,pos_len)
+    model = model_class(model_config,pos_len)
     model.initialize()
 
     # Strip off any "module." from when the model was saved with DDP or other things
@@ -97,19 +99,7 @@ def load_model(checkpoint_file, use_swa, device, pos_len=19, verbose=False):
         swa_model = swa_model.module
 
     if verbose:
-        total_num_params = 0
-        total_trainable_params = 0
-        logging.info("Parameters in model:")
-        for name, param in model.named_parameters():
-            product = 1
-            for dim in param.shape:
-                product *= int(dim)
-            if param.requires_grad:
-                total_trainable_params += product
-            total_num_params += product
-            logging.info(f"{name}, {list(param.shape)}, {product} params")
-        logging.info(f"Total num params: {total_num_params}")
-        logging.info(f"Total trainable params: {total_trainable_params}")
+        log_model_parameters(model)
 
     # Return other useful stuff in state dict too
     other_state_dict = {}
@@ -123,3 +113,16 @@ def load_model(checkpoint_file, use_swa, device, pos_len=19, verbose=False):
         other_state_dict["last_val_metrics"] = state_dict["last_val_metrics"]
 
     return (model, swa_model, other_state_dict)
+
+
+def log_model_parameters(model):
+    total = trainable = 0
+    logging.info("Parameters in model:")
+    for name, param in model.named_parameters():
+        count = param.numel()
+        total += count
+        if param.requires_grad:
+            trainable += count
+        logging.info(f"{name}, {list(param.shape)}, {count} params")
+    logging.info(f"Total num params: {total}")
+    logging.info(f"Total trainable params: {trainable}")

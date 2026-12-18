@@ -1,5 +1,89 @@
 #include "../program/playsettings.h"
 
+static void loadSelfplaySearchSettings(ConfigParser& cfg, PlaySettings& playSettings, int minLookback) {
+  playSettings.cheapSearchProb = cfg.getDouble("cheapSearchProb",0.0,1.0);
+  playSettings.cheapSearchVisits = cfg.getInt("cheapSearchVisits",1,10000000);
+  playSettings.cheapSearchTargetWeight = cfg.getFloat("cheapSearchTargetWeight",0.0f,1.0f);
+  playSettings.reduceVisits = cfg.getBool("reduceVisits");
+  playSettings.reduceVisitsThreshold = cfg.getDouble("reduceVisitsThreshold",0.0,0.999999);
+  playSettings.reduceVisitsThresholdLookback = cfg.getInt("reduceVisitsThresholdLookback",minLookback,1000);
+  playSettings.reducedVisitsMin = cfg.getInt("reducedVisitsMin",1,10000000);
+  playSettings.reducedVisitsWeight = cfg.getFloat("reducedVisitsWeight",0.0f,1.0f);
+  playSettings.policySurpriseDataWeight = cfg.getDouble("policySurpriseDataWeight",0.0,1.0);
+  playSettings.valueSurpriseDataWeight = cfg.getDouble("valueSurpriseDataWeight",0.0,1.0);
+  playSettings.scaleDataWeight = cfg.contains("scaleDataWeight") ? cfg.getDouble("scaleDataWeight",0.01,10.0) : 1.0;
+  playSettings.normalAsymmetricPlayoutProb = cfg.getDouble("normalAsymmetricPlayoutProb",0.0,1.0);
+  playSettings.maxAsymmetricRatio = cfg.getDouble("maxAsymmetricRatio",1.0,100.0);
+
+  if(playSettings.policySurpriseDataWeight + playSettings.valueSurpriseDataWeight > 1.0)
+    throw StringError("policySurpriseDataWeight + valueSurpriseDataWeight > 1.0");
+}
+
+#ifdef KATAHEX
+static void loadPolicyInit(ConfigParser& cfg, PlaySettings& settings) {
+  if(!settings.forSelfPlay && !cfg.contains("initGamesWithPolicy"))
+    return;
+  settings.initGamesWithPolicy = cfg.getBool("initGamesWithPolicy");
+  if(!settings.forSelfPlay && !settings.initGamesWithPolicy)
+    return;
+  settings.policyInitAvgMoveNum = settings.forSelfPlay && !cfg.contains("policyInitAvgMoveNum") ?
+    12.0 : cfg.getDouble("policyInitAvgMoveNum",0.0,100.0);
+  if(cfg.contains("startPosesPolicyInitAvgMoveNum"))
+    settings.startPosesPolicyInitAvgMoveNum = cfg.getDouble("startPosesPolicyInitAvgMoveNum",0.0,100.0);
+  if(cfg.contains("policyInitAreaTemperature"))
+    settings.policyInitAreaTemperature = cfg.getDouble("policyInitAreaTemperature",0.1,5.0);
+}
+
+static void loadGameEndSettings(ConfigParser& cfg, PlaySettings& playSettings) {
+  playSettings.resignThreshold = cfg.getDouble("resignThreshold",-1.0,0.0);
+  playSettings.resignConsecTurns = cfg.getInt("resignConsecTurns",1,100);
+  playSettings.allowEarlyDraw = cfg.getBool("allowEarlyDraw");
+  playSettings.earlyDrawThreshold = cfg.getDouble("earlyDrawThreshold", 0.8, 1.0);
+  playSettings.earlyDrawConsecTurns = cfg.getInt("earlyDrawConsecTurns", 1, 100);
+  playSettings.earlyDrawProbSelfplay = cfg.getDouble("earlyDrawProbSelfplay", 0.0, 1.0);
+}
+
+PlaySettings PlaySettings::loadForMatch(ConfigParser& cfg) {
+  PlaySettings playSettings;
+  playSettings.completelyRandomOpeningProb = 0.0;
+  playSettings.specialOpeningProb = 0.0;
+  if(cfg.contains("matchVisitsTemp"))
+    playSettings.matchVisitsTemp = cfg.getDouble("matchVisitsTemp",0.0,5.0);
+  if(cfg.contains("matchVisitsTempDecay"))
+    playSettings.matchVisitsTempDecay = cfg.getDouble("matchVisitsTempDecay",0.0,100.0);
+  playSettings.allowResignation = cfg.getBool("allowResignation");
+  loadGameEndSettings(cfg,playSettings);
+
+  loadPolicyInit(cfg,playSettings);
+  playSettings.recordTimePerMove = true;
+  return playSettings;
+}
+
+PlaySettings PlaySettings::loadForSelfplay(ConfigParser& cfg) {
+  PlaySettings playSettings;
+  playSettings.forSelfPlay = true;
+  playSettings.allowResignation = cfg.getBool("allowResignation");
+  if(playSettings.allowResignation) {
+    playSettings.selfplayResignProb =
+      cfg.contains("selfplayResignProb") ? cfg.getDouble("selfplayResignProb", 0.0, 1.0) : 0.9;
+    loadGameEndSettings(cfg,playSettings);
+  }
+
+  if(cfg.contains("completelyRandomOpeningProb"))
+    playSettings.completelyRandomOpeningProb = cfg.getDouble("completelyRandomOpeningProb",0.0,1.0);
+  if(cfg.contains("completelyRandomOpeningFillRateAvg"))
+    playSettings.completelyRandomOpeningFillRateAvg = cfg.getDouble("completelyRandomOpeningFillRateAvg",0.0,0.5);
+  if(cfg.contains("specialOpeningProb"))
+    playSettings.specialOpeningProb = cfg.getDouble("specialOpeningProb",0.0,1.0);
+
+  loadPolicyInit(cfg,playSettings);
+  playSettings.sidePositionProb = cfg.getDouble("sidePositionProb",0.0,1.0);
+  if(cfg.contains("selfplayVisitScale"))
+    playSettings.selfplayVisitScale = cfg.getDouble("selfplayVisitScale",0.0,1000000.0);
+  loadSelfplaySearchSettings(cfg,playSettings,0);
+  return playSettings;
+}
+#else
 #include "../program/setup.h"
 
 PlaySettings::PlaySettings()
@@ -119,18 +203,7 @@ PlaySettings PlaySettings::loadForSelfplay(ConfigParser& cfg, bool isDistributed
   playSettings.forkGameMinChoices = cfg.getInt("forkGameMinChoices",1,100);
   playSettings.earlyForkGameMaxChoices = cfg.getInt("earlyForkGameMaxChoices",1,100);
   playSettings.forkGameMaxChoices = cfg.getInt("forkGameMaxChoices",1,100);
-  playSettings.cheapSearchProb = cfg.getDouble("cheapSearchProb",0.0,1.0);
-  playSettings.cheapSearchVisits = cfg.getInt("cheapSearchVisits",1,10000000);
-  playSettings.cheapSearchTargetWeight = cfg.getFloat("cheapSearchTargetWeight",0.0f,1.0f);
-  playSettings.reduceVisits = cfg.getBool("reduceVisits");
-  playSettings.reduceVisitsThreshold = cfg.getDouble("reduceVisitsThreshold",0.0,0.999999);
-  playSettings.reduceVisitsThresholdLookback = cfg.getInt("reduceVisitsThresholdLookback",1,1000);
-  playSettings.reducedVisitsMin = cfg.getInt("reducedVisitsMin",1,10000000);
-  playSettings.reducedVisitsWeight = cfg.getFloat("reducedVisitsWeight",0.0f,1.0f);
-  playSettings.policySurpriseDataWeight = cfg.getDouble("policySurpriseDataWeight",0.0,1.0);
-  playSettings.valueSurpriseDataWeight = cfg.getDouble("valueSurpriseDataWeight",0.0,1.0);
   playSettings.useSearchValueSurprise = cfg.contains("useSearchValueSurprise") ? cfg.getBool("useSearchValueSurprise") : false;
-  playSettings.scaleDataWeight = cfg.contains("scaleDataWeight") ? cfg.getDouble("scaleDataWeight",0.01,10.0) : 1.0;
   playSettings.useReanalyze = cfg.contains("useReanalyze") ? cfg.getBool("useReanalyze") : false;
   if(playSettings.useReanalyze) {
     playSettings.reanalyzeProp = cfg.getDouble("reanalyzeProp",0.0,1.0);
@@ -140,15 +213,12 @@ PlaySettings PlaySettings::loadForSelfplay(ConfigParser& cfg, bool isDistributed
     playSettings.reanalyzeUseOutcomeTargets = cfg.getBool("reanalyzeUseOutcomeTargets");
   }
   playSettings.handicapAsymmetricPlayoutProb = cfg.getDouble("handicapAsymmetricPlayoutProb",0.0,1.0);
-  playSettings.normalAsymmetricPlayoutProb = cfg.getDouble("normalAsymmetricPlayoutProb",0.0,1.0);
-  playSettings.maxAsymmetricRatio = cfg.getDouble("maxAsymmetricRatio",1.0,100.0);
   playSettings.minAsymmetricCompensateKomiProb = cfg.getDouble("minAsymmetricCompensateKomiProb",0.0,1.0);
   playSettings.sekiForkHackProb = cfg.contains("sekiForkHackProb") ? cfg.getDouble("sekiForkHackProb",0.0,1.0) : 0.0;
   playSettings.forSelfPlay = true;
   playSettings.logSearchTreeOptions = Setup::loadLogSearchTreeOptions(cfg);
 
-  if(playSettings.policySurpriseDataWeight + playSettings.valueSurpriseDataWeight > 1.0)
-    throw StringError("policySurpriseDataWeight + valueSurpriseDataWeight > 1.0");
+  loadSelfplaySearchSettings(cfg,playSettings,1);
 
   //In an asymmetric game, the side without the advantage searches with as little as 2/(maxAsymmetricRatio+1) of the
   //visits it otherwise would, and self-play requires every search to have at least 5. Check the smallest searches
@@ -163,3 +233,4 @@ PlaySettings PlaySettings::loadForSelfplay(ConfigParser& cfg, bool isDistributed
 
   return playSettings;
 }
+#endif

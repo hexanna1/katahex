@@ -9,7 +9,9 @@
 
 #include "../core/global.h"
 #include "../core/hash.h"
+#ifndef KATAHEX
 #include "../external/nlohmann_json/json.hpp"
+#endif
 
 #ifndef COMPILE_MAX_BOARD_LEN
 #define COMPILE_MAX_BOARD_LEN 19
@@ -54,6 +56,16 @@ namespace Location
   inline int getY(Loc loc, int x_size) { return (loc / (x_size+1)) - 1; }
 
   void getAdjacentOffsets(short adj_offsets[8], int x_size);
+#ifdef KATAHEX
+  std::string toString(Loc loc, const Board& b);
+  // Unskewed columns use every letter, including i, then aa, ab, ...
+  std::string humanColumn(int x);
+  bool tryParseHumanColumn(const std::string& s, size_t& pos, int& x);
+  std::string toStringMach(Loc loc, const Board& b);
+
+  bool tryOfString(const std::string& str, const Board& b, Loc& result);
+  Loc ofString(const std::string& str, const Board& b);
+#else
   bool isAdjacent(Loc loc0, Loc loc1, int x_size);
   Loc getMirrorLoc(Loc loc, int x_size, int y_size);
   Loc getCenterLoc(int x_size, int y_size);
@@ -78,6 +90,7 @@ namespace Location
   bool tryOfStringAllowNull(const std::string& str, const Board& b, Loc& result);
   Loc ofStringAllowNull(const std::string& str, int x_size, int y_size);
   Loc ofStringAllowNull(const std::string& str, const Board& b);
+#endif
 
   std::vector<Loc> parseSequence(const std::string& str, const Board& b);
 }
@@ -85,6 +98,9 @@ namespace Location
 //Simple structure for storing moves. Not used below, but this is a convenient place to define it.
 STRUCT_NAMED_PAIR(Loc,loc,Player,pla,Move);
 
+#ifdef KATAHEX
+#include "../../games/game/board.inc"
+#else
 //Fast lightweight board designed for playouts and simulations, where speed is essential.
 //Simple ko rule only.
 //Does not enforce player turn order.
@@ -164,6 +180,7 @@ struct Board
 
   //Functions------------------------------------
 
+  int playableArea() const { return x_size * y_size; }
   double sqrtBoardArea() const;
 
   //Gets the number of stones of the chain at loc. Precondition: location must be black or white.
@@ -382,8 +399,6 @@ struct Board
 
   //static void monteCarloOwner(Player player, Board* board, int mc_counts[]);
 };
-
-
-
+#endif
 
 #endif // GAME_BOARD_H_

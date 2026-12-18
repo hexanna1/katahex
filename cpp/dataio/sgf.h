@@ -42,9 +42,13 @@ struct SgfNode {
 
   Color getPLSpecifiedColor() const;
   Rules getRulesFromRUTagOrFail() const;
+#ifdef KATAHEX
+  BoardShape getBoardShape(BoardShape defaultShape = Board::DEFAULT_SHAPE) const;
+#else
   Player getSgfWinner() const;
   float getKomiOrFail() const;
   float getKomiOrDefault(float defaultKomi) const;
+#endif
 
   std::string getPlayerName(Player pla) const;
 };
@@ -65,13 +69,18 @@ struct Sgf {
 
   static std::unique_ptr<Sgf> parse(const std::string& str);
   static std::unique_ptr<Sgf> loadFile(const std::string& file);
+#ifndef KATAHEX
   static std::vector<std::unique_ptr<Sgf>> loadFiles(const std::vector<std::string>& files);
   static std::vector<std::unique_ptr<Sgf>> loadSgfsFile(const std::string& file);
   static std::vector<std::unique_ptr<Sgf>> loadSgfsFiles(const std::vector<std::string>& files);
 
   static std::vector<std::unique_ptr<Sgf>> loadSgfOrSgfsLogAndIgnoreErrors(const std::string& file, Logger& logger);
 
+#endif
   XYSize getXYSize() const;
+#ifdef KATAHEX
+  BoardShape getBoardShape(BoardShape defaultShape = Board::DEFAULT_SHAPE) const;
+#else
   float getKomiOrFail() const;
   float getKomiOrDefault(float defaultKomi) const;
   bool hasRules() const;
@@ -82,14 +91,17 @@ struct Sgf {
 
   int getRank(Player pla) const; //dan ranks are 1d=0, 2d=1,... 9d=8. Kyu ranks are negative.
   int getRating(Player pla) const;
+#endif
   std::string getPlayerName(Player pla) const;
 
+#ifndef KATAHEX
   bool hasRootProperty(const std::string& property) const;
   std::string getRootPropertyWithDefault(const std::string& property, const std::string& defaultRet) const;
   std::vector<std::string> getRootProperties(const std::string& property) const;
 
   void addRootProperty(const std::string& key, const std::string& value);
 
+#endif
   void getPlacements(std::vector<Move>& moves, int xSize, int ySize) const;
   void getMoves(std::vector<Move>& moves, int xSize, int ySize, std::vector<Loc>* passForKoLocs = nullptr) const;
 
@@ -121,6 +133,7 @@ struct Sgf {
     double weight;
     //Arbitrary label or metadata
     std::string metadata;
+#ifndef KATAHEX
     //Scaling of training weight in the training data
     double trainingWeight = 1.0;
     //Optional rules for games started from this sample, in any format Rules::parseRules accepts. Empty means
@@ -136,8 +149,10 @@ struct Sgf {
     int exactStart = 0;
 
     static std::string toJsonLine(const PositionSample& sample);
+#endif
     static PositionSample ofJsonLine(const std::string& s);
 
+#ifndef KATAHEX
     //Return a copy of this sample with all player stones and moves flipped to the opposite color
     Sgf::PositionSample getColorFlipped() const;
 
@@ -170,8 +185,17 @@ struct Sgf {
     bool isEqualForTesting(const PositionSample& other, bool checkNumCaptures, bool checkSimpleKo) const;
 
     static void writePosOfHist(PositionSample& sampleBuf, const BoardHistory& hist, Player nextPla);
+#endif
   };
 
+#ifdef KATAHEX
+  // Samples follow placements and moves, in file order.
+  void iterAllUniquePositions(
+    std::set<Hash128>& uniqueHashes, bool hashComments, bool hashParent, bool allowGameOver,
+    const std::function<void(PositionSample&,const BoardHistory&,const std::string&)>& f,
+    BoardShape defaultShape = Board::DEFAULT_SHAPE
+  ) const;
+#else
   //Loads SGF all unique positions in ALL branches of that SGF.
   //Hashes are used to filter out "identical" positions when loading many files from different SGFs that may have overlapping openings, etc.
   //The hashes are not guaranteed to correspond to position hashes, or anything else external to this function itself.
@@ -212,6 +236,7 @@ struct Sgf {
     const std::function<void(PositionSample&,const BoardHistory&,const std::string&)>& f,
     bool tolerateIllegalMoves = false
   ) const;
+#endif
 
   static std::set<Hash128> readExcludes(const std::vector<std::string>& files);
 
@@ -255,17 +280,21 @@ struct CompactSgf {
   SgfNode rootNode;
   std::vector<Move> placements;
   std::vector<Move> moves;
+#ifndef KATAHEX
   //Parallel to moves. For a pass marked as a pass for ko, the marked location, else Board::NULL_LOC.
   //The setup and playMoves functions below replay such a pass as a move at that location, which is how BoardHistory
   //represents a pass for ko, but only if it is a legal pass for ko in the replayed position.
   std::vector<Loc> passForKoLocs;
+#endif
   int xSize;
   int ySize;
+#ifndef KATAHEX
   int64_t depth;
   Player sgfWinner;
   Hash128 hash;
 
   CompactSgf(const Sgf& sgf);
+#endif
   CompactSgf(Sgf&& sgf);
   ~CompactSgf();
 
@@ -274,6 +303,11 @@ struct CompactSgf {
 
   static std::unique_ptr<CompactSgf> parse(const std::string& str);
   static std::unique_ptr<CompactSgf> loadFile(const std::string& file);
+#ifdef KATAHEX
+  Rules getRulesOrWarn(const Rules& defaultRules, const std::function<void(const std::string& msg)>& f) const;
+  Player setupInitialBoard(Board& board, BoardShape defaultShape = Board::DEFAULT_SHAPE) const;
+  void playMovesTolerant(Board& board, BoardHistory& hist, int64_t turnIdx) const;
+#else
   static std::vector<std::unique_ptr<CompactSgf>> loadFiles(const std::vector<std::string>& files);
 
   bool hasRules() const;
@@ -303,6 +337,7 @@ struct CompactSgf {
   void playMovesTolerant(Board& board, Player& nextPla, BoardHistory& hist, int64_t turnIdx, bool preventEncore) const;
   //Starts in the recorded cleanup phase only if preventEncore is false.
   void setupBoardAndHistTolerant(const Rules& initialRules, Board& board, Player& nextPla, BoardHistory& hist, int64_t turnIdx, bool preventEncore, const BoardHistoryModes& modes) const;
+#endif
 };
 
 namespace WriteSgf {
@@ -318,6 +353,7 @@ namespace WriteSgf {
     bool tryNicerRulesString,
     bool omitResignPlayerMove
   );
+#ifndef KATAHEX
   void writeSgf(
     std::ostream& out, const std::string& bName, const std::string& wName,
     const BoardHistory& endHist,
@@ -355,12 +391,17 @@ namespace WriteSgf {
     double overrideFinishedWhiteScore
   );
 
+#endif
   //If hist is a finished game, print the result to out along with SGF tag, else do nothing
   void printGameResult(std::ostream& out, const BoardHistory& hist);
+#ifndef KATAHEX
   void printGameResult(std::ostream& out, const BoardHistory& hist, double overrideFinishedWhiteScore);
+#endif
   //Get the game result without a surrounding sgf tag
   std::string gameResultNoSgfTag(const BoardHistory& hist);
+#ifndef KATAHEX
   std::string gameResultNoSgfTag(const BoardHistory& hist, double overrideFinishedWhiteScore);
+#endif
 }
 
 #endif  // DATAIO_SGF_H_

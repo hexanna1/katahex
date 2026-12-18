@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 
 using namespace std;
@@ -342,6 +343,18 @@ string ConfigParser::getAllKeyVals() const {
     ost << it->first + " = " + it->second << endl;
   }
   return ost.str();
+}
+
+void ConfigParser::writeConfig(ostream& out) const {
+  for(const auto& entry : keyValues) {
+    const string& value = entry.second;
+    out << entry.first << " = ";
+    if(value.find_first_of("#\"") != string::npos || Global::trim(value) != value)
+      out << std::quoted(value);
+    else
+      out << value;
+    out << '\n';
+  }
 }
 
 void ConfigParser::unsetUsedKey(const string& key) {

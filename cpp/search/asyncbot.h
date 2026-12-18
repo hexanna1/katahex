@@ -11,6 +11,7 @@ class AsyncBot {
     Logger* logger,
     const std::string& randSeed
   );
+#ifndef KATAHEX
   AsyncBot(
     const SearchParams& params,
     NNEvaluator* nnEval,
@@ -18,6 +19,7 @@ class AsyncBot {
     Logger* logger,
     const std::string& randSeed
   );
+#endif
   ~AsyncBot();
 
   AsyncBot(const AsyncBot& other) = delete;
@@ -44,29 +46,33 @@ class AsyncBot {
   //pla must not already be the player to move. See Search::setPlayerAndClearHistory.
   void setPlayerAndClearHistory(Player pla);
   void setPlayerIfNew(Player pla);
-  void setKomiIfNew(float newKomi);
   void setRootHintLoc(Loc loc);
   void setAvoidMoveUntilByLoc(const std::vector<int>& bVec, const std::vector<int>& wVec);
-  void setAvoidMoveUntilRescaleRoot(bool b);
   //Exception to the above: does not stop the search. Safe to call at any time, including during a search,
   //and takes effect for its subsequent playouts.
   void setRootFocus(const std::vector<Loc>& moves, const std::vector<double>& weights, double prob);
-  void setAlwaysIncludeOwnerMap(bool b);
   void setParams(const SearchParams& params);
   void setParamsNoClearing(const SearchParams& params);
   void setExternalPatternBonusTable(std::unique_ptr<PatternBonusTable>&& table);
   void setCopyOfExternalPatternBonusTable(const std::unique_ptr<PatternBonusTable>& table);
-  void setExternalEvalCache(const std::shared_ptr<EvalCacheTable>& cache);
   void clearSearch();
-  void clearEvalCache();
 
   //Updates position and preserves the relevant subtree of search
   //Will stop any ongoing search, waiting for a full stop.
   //If the move is not legal for the current player, returns false and does nothing, else returns true
   bool makeMove(Loc moveLoc, Player movePla);
-  bool makeMove(Loc moveLoc, Player movePla, bool preventEncore);
   bool isLegalTolerant(Loc moveLoc, Player movePla) const;
   bool isLegalStrict(Loc moveLoc, Player movePla) const;
+
+#ifndef KATAHEX
+  //Go search options. Like the setters above, these stop any ongoing search.
+  void setKomiIfNew(float newKomi);
+  void setAvoidMoveUntilRescaleRoot(bool b);
+  void setAlwaysIncludeOwnerMap(bool b);
+  void setExternalEvalCache(const std::shared_ptr<EvalCacheTable>& cache);
+  void clearEvalCache();
+  bool makeMove(Loc moveLoc, Player movePla, bool preventEncore);
+#endif
 
   //Begin searching and produce a move.
   //Will stop any ongoing search, waiting for a full stop.

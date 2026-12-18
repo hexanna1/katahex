@@ -3278,17 +3278,15 @@ def compute_attn_logit_dataless_bounds(model) -> Dict[str, float]:
     return bounds
 
 
-class Model(torch.nn.Module):
+class ModelBase(torch.nn.Module):
     def __init__(self, config: modelconfigs.ModelConfig, pos_len: int):
-        super(Model, self).__init__()
-
+        super().__init__()
         self.config = config
         self.norm_kind = config["norm_kind"]
         self.block_kind = config["block_kind"]
         self.c_trunk = config["trunk_num_channels"]
         self.c_mid = config["mid_num_channels"]
         self.c_gpool = config["gpool_num_channels"]
-        self.c_outermid = config["outermid_num_channels"] if "outermid_num_channels" in config else self.c_mid
         self.c_p1 = config["p1_num_channels"]
         self.c_g1 = config["g1_num_channels"]
         self.c_v1 = config["v1_num_channels"]
@@ -3297,23 +3295,6 @@ class Model(torch.nn.Module):
         self.num_scorebeliefs = config["num_scorebeliefs"]
         self.num_total_blocks = len(self.block_kind)
         self.pos_len = pos_len
-
-        if config["version"] <= 12:
-            self.td_score_multiplier = 20.0
-            self.scoremean_multiplier = 20.0
-            self.scorestdev_multiplier = 20.0
-            self.lead_multiplier = 20.0
-            self.variance_time_multiplier = 40.0
-            self.shortterm_value_error_multiplier = 0.25
-            self.shortterm_score_error_multiplier = 30.0
-        else:
-            self.td_score_multiplier = 20.0
-            self.scoremean_multiplier = 20.0
-            self.scorestdev_multiplier = 20.0
-            self.lead_multiplier = 20.0
-            self.variance_time_multiplier = 40.0
-            self.shortterm_value_error_multiplier = 0.25
-            self.shortterm_score_error_multiplier = 150.0
 
         self.trunk_normless = "trunk_normless" in config and config["trunk_normless"]
         self.trunk_final_rmsnorm = "trunk_final_rmsnorm" in config and config["trunk_final_rmsnorm"]
@@ -3327,19 +3308,225 @@ class Model(torch.nn.Module):
 
         self.activation = "relu" if "activation" not in config else config["activation"]
 
-        if config["initial_conv_1x1"]:
-            self.conv_spatial = torch.nn.Conv2d(22, self.c_trunk, kernel_size=1, padding="same", bias=False)
-        else:
-            self.conv_spatial = torch.nn.Conv2d(22, self.c_trunk, kernel_size=3, padding="same", bias=False)
+        kernel_size = 1 if config["initial_conv_1x1"] else 3
+        self.conv_spatial = torch.nn.Conv2d(22, self.c_trunk, kernel_size=kernel_size, padding="same", bias=False)
         self.linear_global = torch.nn.Linear(19, self.c_trunk, bias=False)
+
+        self.bin_input_shape = [22, pos_len, pos_len]
+        self.global_input_shape = [19]
+
+        self.td_score_multiplier = 20.0
+        self.scoremean_multiplier = 20.0
+        self.scorestdev_multiplier = 20.0
+        self.lead_multiplier = 20.0
+        self.variance_time_multiplier = 40.0
+        self.shortterm_value_error_multiplier = 0.25
+        self.shortterm_score_error_multiplier = 30.0
+
+    def _nested_bottleneck(self, name, internal_length, use_gpool):
+        return NestedBottleneckResBlock(
+            name=name,
+            internal_length=internal_length,
+            c_main=self.c_trunk,
+            c_mid=self.c_mid,
+            c_gpool=self.c_gpool if use_gpool else None,
+            config=self.config,
+            activation=self.activation,
+        )
+
+    def _build_heads(self, spatial_cgroup_size=None):
+        if self.trunk_final_rmsnorm:
+            spatial = self.config.get("trunk_rmsnorm_spatial", False)
+            cgroup_size = spatial_cgroup_size if spatial else None
+            self.norm_trunkfinal = RMSNormMask(self.c_trunk, self.config, spatial=spatial, cgroup_size=cgroup_size)
+        elif self.trunk_normless:
+            self.norm_trunkfinal = BiasMask(self.c_trunk, self.config, is_after_batchnorm=True)
+        else:
+            self.norm_trunkfinal = NormMask(self.c_trunk, self.config, fixup_use_gamma=False, is_last_batchnorm=True)
+        self.act_trunkfinal = act(self.activation)
+
+        self.policy_head = PolicyHead(
+            self.c_trunk,
+            self.c_p1,
+            self.c_g1,
+            self.config,
+            self.activation,
+        )
+        self.value_head = ValueHead(
+            self.c_trunk,
+            self.c_v1,
+            self.c_v2,
+            self.c_sv2,
+            self.num_scorebeliefs,
+            self.config,
+            self.activation,
+            self.pos_len,
+        )
+        if self.has_intermediate_head:
+            self.norm_intermediate_trunkfinal = NormMask(self.c_trunk, self.config, fixup_use_gamma=False, is_last_batchnorm=True)
+            self.act_intermediate_trunkfinal = act(self.activation)
+            self.intermediate_policy_head = PolicyHead(
+                self.c_trunk,
+                self.c_p1,
+                self.c_g1,
+                self.config,
+                self.activation,
+            )
+            self.intermediate_value_head = ValueHead(
+                self.c_trunk,
+                self.c_v1,
+                self.c_v2,
+                self.c_sv2,
+                self.num_scorebeliefs,
+                self.config,
+                self.activation,
+                self.pos_len,
+            )
+
+    def _initialize_inputs(self):
+        spatial_scale = 0.8
+        global_scale = 0.6
+        init_weights(self.conv_spatial.weight, self.activation, scale=spatial_scale)
+        init_weights(self.linear_global.weight, self.activation, scale=global_scale)
+
+    def _initialize_blocks(self):
+        if self.norm_kind == "fixup":
+            fixup_scale = 1.0 / math.sqrt(self.num_total_blocks)
+            for block in self.blocks:
+                block.initialize(fixup_scale=fixup_scale)
+        elif self.norm_kind == "fixscale" or self.norm_kind == "fixbrenorm" or self.norm_kind == "fixscaleonenorm":
+            for i, block in enumerate(self.blocks):
+                block.initialize(fixup_scale=1.0 / math.sqrt(i+1.0))
+            self.norm_trunkfinal.set_scale(1.0 / math.sqrt(self.num_total_blocks+1.0))
+        else:
+            for block in self.blocks:
+                block.initialize(fixup_scale=1.0)
+
+    def _initialize_heads(self):
+        self.policy_head.initialize()
+        self.value_head.initialize()
+        if self.has_intermediate_head:
+            self.intermediate_policy_head.initialize()
+            self.intermediate_value_head.initialize()
+
+    def get_norm_kind(self) -> str:
+        return self.norm_kind
+
+    def get_has_intermediate_head(self) -> bool:
+        return self.has_intermediate_head
+
+    def _add_trunk_reg_dict(self, reg_dict, input_group, metadata_encoder=None):
+        reg_dict[input_group].append(self.conv_spatial.weight)
+        reg_dict[input_group].append(self.linear_global.weight)
+        if metadata_encoder is not None:
+            metadata_encoder.add_reg_dict(reg_dict)
+        for block in self.blocks:
+            block.add_reg_dict(reg_dict)
+
+    def _add_head_reg_dict(self, reg_dict):
+        self.norm_trunkfinal.add_reg_dict(reg_dict)
+        self.policy_head.add_reg_dict(reg_dict)
+        self.value_head.add_reg_dict(reg_dict)
+        if self.has_intermediate_head:
+            self.norm_intermediate_trunkfinal.add_reg_dict(reg_dict)
+            self.intermediate_policy_head.add_reg_dict(reg_dict)
+            self.intermediate_value_head.add_reg_dict(reg_dict)
+
+    def set_brenorm_params(self, renorm_avg_momentum: float, rmax: float, dmax: float):
+        for block in self.blocks:
+            block.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
+        self.norm_trunkfinal.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
+        self.policy_head.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
+        self.value_head.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
+        if self.has_intermediate_head:
+            self.norm_intermediate_trunkfinal.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
+            self.intermediate_policy_head.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
+            self.intermediate_value_head.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
+
+    def add_brenorm_clippage(self, upper_rclippage, lower_rclippage, dclippage):
+        for block in self.blocks:
+            block.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
+        self.norm_trunkfinal.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
+        self.policy_head.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
+        self.value_head.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
+        if self.has_intermediate_head:
+            self.norm_intermediate_trunkfinal.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
+            self.intermediate_policy_head.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
+            self.intermediate_value_head.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
+
+    def float32ify_output(self, outputs_byheads):
+        return tuple(self.float32ify_single_heads_output(outputs) for outputs in outputs_byheads)
+
+    def float32ify_single_heads_output(self, outputs):
+        return tuple(output.to(torch.float32) for output in outputs)
+
+    def postprocess_output(self, outputs_byheads):
+        return tuple(self.postprocess_single_heads_output(outputs) for outputs in outputs_byheads)
+
+    def postprocess_single_heads_output(self, outputs):
+        (
+            out_policy,
+            out_value,
+            out_miscvalue,
+            out_moremiscvalue,
+            out_ownership,
+            out_scoring,
+            out_futurepos,
+            out_seki,
+            out_scorebelief_logprobs,
+        ) = outputs
+
+        policy_logits = out_policy
+        value_logits = out_value
+        td_value_logits = torch.stack((out_miscvalue[:,4:7], out_miscvalue[:,7:10], out_moremiscvalue[:,2:5]), dim=1)
+        pred_td_score = out_moremiscvalue[:,5:8] * self.td_score_multiplier
+        ownership_pretanh = out_ownership
+        pred_scoring = out_scoring
+        futurepos_pretanh = out_futurepos
+        seki_logits = out_seki
+        pred_scoremean = out_miscvalue[:, 0] * self.scoremean_multiplier
+        pred_scorestdev = SoftPlusWithGradientFloorFunction.apply(out_miscvalue[:, 1], 0.05, False) * self.scorestdev_multiplier
+        pred_lead = out_miscvalue[:, 2] * self.lead_multiplier
+        pred_variance_time = SoftPlusWithGradientFloorFunction.apply(out_miscvalue[:, 3], 0.05, False) * self.variance_time_multiplier
+        if self.config["version"] < 14:
+            pred_shortterm_value_error = SoftPlusWithGradientFloorFunction.apply(out_moremiscvalue[:,0], 0.05, False) * self.shortterm_value_error_multiplier
+            pred_shortterm_score_error = SoftPlusWithGradientFloorFunction.apply(out_moremiscvalue[:,1], 0.05, False) * self.shortterm_score_error_multiplier
+        else:
+            pred_shortterm_value_error = SoftPlusWithGradientFloorFunction.apply(out_moremiscvalue[:,0], 0.05, True) * self.shortterm_value_error_multiplier
+            pred_shortterm_score_error = SoftPlusWithGradientFloorFunction.apply(out_moremiscvalue[:,1], 0.05, True) * self.shortterm_score_error_multiplier
+        scorebelief_logits = out_scorebelief_logprobs
+
+        return (
+            policy_logits,      # N, num_policy_outputs, move
+            value_logits,       # N, {win,loss,noresult}
+            td_value_logits,    # N, {long, mid, short} {win,loss,noresult}
+            pred_td_score,      # N, {long, mid, short}
+            ownership_pretanh,  # N, 1, y, x
+            pred_scoring,       # N, 1, y, x
+            futurepos_pretanh,  # N, 2, y, x
+            seki_logits,        # N, 4, y, x
+            pred_scoremean,     # N
+            pred_scorestdev,    # N
+            pred_lead,          # N
+            pred_variance_time, # N
+            pred_shortterm_value_error, # N
+            pred_shortterm_score_error, # N
+            scorebelief_logits, # N, 2 * (self.pos_len*self.pos_len + EXTRA_SCORE_DISTR_RADIUS)
+        )
+
+
+class Model(ModelBase):
+    def __init__(self, config: modelconfigs.ModelConfig, pos_len: int):
+        super().__init__(config, pos_len)
+        self.c_outermid = config["outermid_num_channels"] if "outermid_num_channels" in config else self.c_mid
+
+        if config["version"] > 12:
+            self.shortterm_score_error_multiplier = 150.0
 
         if "metadata_encoder" in config and config["metadata_encoder"] is not None:
             self.metadata_encoder = MetadataEncoder(config)
         else:
             self.metadata_encoder = None
-
-        self.bin_input_shape = [22, pos_len, pos_len]
-        self.global_input_shape = [19]
 
         # Create shared GAB template MLP if any block uses GAB
         has_gab = any(_block_kind_uses_gab(bk[1]) for bk in self.block_kind)
@@ -3430,15 +3617,7 @@ class Model(torch.nn.Module):
                     activation=self.activation,
                 ))
             elif block_kind == "bottlenest2":
-                self.blocks.append(NestedBottleneckResBlock(
-                    name=block_name,
-                    internal_length=2,
-                    c_main=self.c_trunk,
-                    c_mid=self.c_mid,
-                    c_gpool=(self.c_gpool if use_gpool_this_block else None),
-                    config=self.config,
-                    activation=self.activation,
-                ))
+                self.blocks.append(self._nested_bottleneck(block_name, 2, use_gpool_this_block))
             elif block_kind == "dilatedbottlenest2":
                 assert not use_gpool_this_block
                 self.blocks.append(DilationNestedBottleneckResBlock(
@@ -3450,15 +3629,7 @@ class Model(torch.nn.Module):
                     activation=self.activation,
                 ))
             elif block_kind == "bottlenest3":
-                self.blocks.append(NestedBottleneckResBlock(
-                    name=block_name,
-                    internal_length=3,
-                    c_main=self.c_trunk,
-                    c_mid=self.c_mid,
-                    c_gpool=(self.c_gpool if use_gpool_this_block else None),
-                    config=self.config,
-                    activation=self.activation,
-                ))
+                self.blocks.append(self._nested_bottleneck(block_name, 3, use_gpool_this_block))
             elif block_kind == "attnrope":
                 self.blocks.append(TransformerAttentionBlock(
                     name=block_name,
@@ -3749,53 +3920,7 @@ class Model(torch.nn.Module):
         # trainloop_helpers.configure_model_for_compile (KATAGO_PACKED_TOKENS).
         self.packed_tokens = False
 
-        if self.trunk_final_rmsnorm:
-            spatial = config.get("trunk_rmsnorm_spatial", False)
-            cgroup_size = config.get("rmsnorm_spatial_cgroup_size", None) if spatial else None
-            self.norm_trunkfinal = RMSNormMask(self.c_trunk, self.config, spatial=spatial, cgroup_size=cgroup_size)
-        elif self.trunk_normless:
-            self.norm_trunkfinal = BiasMask(self.c_trunk, self.config, is_after_batchnorm=True)
-        else:
-            self.norm_trunkfinal = NormMask(self.c_trunk, self.config, fixup_use_gamma=False, is_last_batchnorm=True)
-        self.act_trunkfinal = act(self.activation)
-
-        self.policy_head = PolicyHead(
-            self.c_trunk,
-            self.c_p1,
-            self.c_g1,
-            self.config,
-            self.activation,
-        )
-        self.value_head = ValueHead(
-            self.c_trunk,
-            self.c_v1,
-            self.c_v2,
-            self.c_sv2,
-            self.num_scorebeliefs,
-            self.config,
-            self.activation,
-            self.pos_len,
-        )
-        if self.has_intermediate_head:
-            self.norm_intermediate_trunkfinal = NormMask(self.c_trunk, self.config, fixup_use_gamma=False, is_last_batchnorm=True)
-            self.act_intermediate_trunkfinal = act(self.activation)
-            self.intermediate_policy_head = PolicyHead(
-                self.c_trunk,
-                self.c_p1,
-                self.c_g1,
-                self.config,
-                self.activation,
-            )
-            self.intermediate_value_head = ValueHead(
-                self.c_trunk,
-                self.c_v1,
-                self.c_v2,
-                self.c_sv2,
-                self.num_scorebeliefs,
-                self.config,
-                self.activation,
-                self.pos_len,
-            )
+        self._build_heads(config.get("rmsnorm_spatial_cgroup_size"))
 
     @property
     def device(self):
@@ -3803,10 +3928,7 @@ class Model(torch.nn.Module):
 
     def initialize(self):
         with torch.no_grad():
-            spatial_scale = 0.8
-            global_scale = 0.6
-            init_weights(self.conv_spatial.weight, self.activation, scale=spatial_scale)
-            init_weights(self.linear_global.weight, self.activation, scale=global_scale)
+            self._initialize_inputs()
 
             if self.metadata_encoder is not None:
                 self.metadata_encoder.initialize()
@@ -3815,33 +3937,14 @@ class Model(torch.nn.Module):
             if self.tab_module is not None:
                 self.tab_module.initialize()
 
-            if self.norm_kind == "fixup":
-                fixup_scale = 1.0 / math.sqrt(self.num_total_blocks)
-                for block in self.blocks:
-                    block.initialize(fixup_scale=fixup_scale)
-            elif self.norm_kind == "fixscale" or self.norm_kind == "fixbrenorm" or self.norm_kind == "fixscaleonenorm":
-                for i, block in enumerate(self.blocks):
-                    block.initialize(fixup_scale=1.0 / math.sqrt(i+1.0))
-                self.norm_trunkfinal.set_scale(1.0 / math.sqrt(self.num_total_blocks+1.0))
-            else:
-                for block in self.blocks:
-                    block.initialize(fixup_scale=1.0)
+            self._initialize_blocks()
 
             if self.use_rw_registers:
                 # Zero-init readout so registers start as no-ops
                 self.rw_reg_readout_proj2.weight.data.zero_()
 
-            self.policy_head.initialize()
-            self.value_head.initialize()
-            if self.has_intermediate_head:
-                self.intermediate_policy_head.initialize()
-                self.intermediate_value_head.initialize()
+            self._initialize_heads()
 
-    def get_norm_kind(self) -> bool:
-        return self.norm_kind
-
-    def get_has_intermediate_head(self) -> bool:
-        return self.has_intermediate_head
     def get_has_metadata_encoder(self) -> bool:
         return self.metadata_encoder is not None
 
@@ -3858,12 +3961,7 @@ class Model(torch.nn.Module):
         reg_dict["output"] = []
         reg_dict["output_noreg"] = []
 
-        reg_dict["input"].append(self.conv_spatial.weight)
-        reg_dict["input"].append(self.linear_global.weight)
-        if self.metadata_encoder is not None:
-            self.metadata_encoder.add_reg_dict(reg_dict)
-        for block in self.blocks:
-            block.add_reg_dict(reg_dict)
+        self._add_trunk_reg_dict(reg_dict, "input", self.metadata_encoder)
         if self.gab_template_mlp is not None:
             self.gab_template_mlp.add_reg_dict(reg_dict)
         if self.tab_module is not None:
@@ -3886,36 +3984,7 @@ class Model(torch.nn.Module):
             reg_dict["normal_gamma"].append(self.rw_reg_readout_norm.weight)
             reg_dict["normal"].append(self.rw_reg_readout_proj1.weight)
             reg_dict["normal"].append(self.rw_reg_readout_proj2.weight)
-        self.norm_trunkfinal.add_reg_dict(reg_dict)
-        self.policy_head.add_reg_dict(reg_dict)
-        self.value_head.add_reg_dict(reg_dict)
-        if self.has_intermediate_head:
-            self.norm_intermediate_trunkfinal.add_reg_dict(reg_dict)
-            self.intermediate_policy_head.add_reg_dict(reg_dict)
-            self.intermediate_value_head.add_reg_dict(reg_dict)
-
-
-    def set_brenorm_params(self, renorm_avg_momentum: float, rmax: float, dmax: float):
-        for block in self.blocks:
-            block.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
-        self.norm_trunkfinal.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
-        self.policy_head.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
-        self.value_head.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
-        if self.has_intermediate_head:
-            self.norm_intermediate_trunkfinal.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
-            self.intermediate_policy_head.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
-            self.intermediate_value_head.set_brenorm_params(renorm_avg_momentum, rmax, dmax)
-
-    def add_brenorm_clippage(self, upper_rclippage, lower_rclippage, dclippage):
-        for block in self.blocks:
-            block.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
-        self.norm_trunkfinal.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
-        self.policy_head.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
-        self.value_head.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
-        if self.has_intermediate_head:
-            self.norm_intermediate_trunkfinal.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
-            self.intermediate_policy_head.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
-            self.intermediate_value_head.add_brenorm_clippage(upper_rclippage, lower_rclippage, dclippage)
+        self._add_head_reg_dict(reg_dict)
 
     def _trunk_residual_factors(self, block_idx):
         """Return (trunk_factor, residual_factor) for combining trunk and residual at block_idx.
@@ -4486,84 +4555,3 @@ class Model(torch.nn.Module):
             out_seki,
             out_scorebelief_logprobs,
         ),)
-
-    def float32ify_output(self, outputs_byheads):
-        return tuple(self.float32ify_single_heads_output(outputs) for outputs in outputs_byheads)
-
-    def float32ify_single_heads_output(self, outputs):
-        (
-            out_policy,
-            out_value,
-            out_miscvalue,
-            out_moremiscvalue,
-            out_ownership,
-            out_scoring,
-            out_futurepos,
-            out_seki,
-            out_scorebelief_logprobs,
-        ) = outputs
-        return (
-            out_policy.to(torch.float32),
-            out_value.to(torch.float32),
-            out_miscvalue.to(torch.float32),
-            out_moremiscvalue.to(torch.float32),
-            out_ownership.to(torch.float32),
-            out_scoring.to(torch.float32),
-            out_futurepos.to(torch.float32),
-            out_seki.to(torch.float32),
-            out_scorebelief_logprobs.to(torch.float32),
-        )
-
-    def postprocess_output(self, outputs_byheads):
-        return tuple(self.postprocess_single_heads_output(outputs) for outputs in outputs_byheads)
-
-    def postprocess_single_heads_output(self, outputs):
-        (
-            out_policy,
-            out_value,
-            out_miscvalue,
-            out_moremiscvalue,
-            out_ownership,
-            out_scoring,
-            out_futurepos,
-            out_seki,
-            out_scorebelief_logprobs,
-        ) = outputs
-
-        policy_logits = out_policy
-        value_logits = out_value
-        td_value_logits = torch.stack((out_miscvalue[:,4:7], out_miscvalue[:,7:10], out_moremiscvalue[:,2:5]), dim=1)
-        pred_td_score = out_moremiscvalue[:,5:8] * self.td_score_multiplier
-        ownership_pretanh = out_ownership
-        pred_scoring = out_scoring
-        futurepos_pretanh = out_futurepos
-        seki_logits = out_seki
-        pred_scoremean = out_miscvalue[:, 0] * self.scoremean_multiplier
-        pred_scorestdev = SoftPlusWithGradientFloorFunction.apply(out_miscvalue[:, 1], 0.05, False) * self.scorestdev_multiplier
-        pred_lead = out_miscvalue[:, 2] * self.lead_multiplier
-        pred_variance_time = SoftPlusWithGradientFloorFunction.apply(out_miscvalue[:, 3], 0.05, False) * self.variance_time_multiplier
-        if self.config["version"] < 14:
-            pred_shortterm_value_error = SoftPlusWithGradientFloorFunction.apply(out_moremiscvalue[:,0], 0.05, False) * self.shortterm_value_error_multiplier
-            pred_shortterm_score_error = SoftPlusWithGradientFloorFunction.apply(out_moremiscvalue[:,1], 0.05, False) * self.shortterm_score_error_multiplier
-        else:
-            pred_shortterm_value_error = SoftPlusWithGradientFloorFunction.apply(out_moremiscvalue[:,0], 0.05, True) * self.shortterm_value_error_multiplier
-            pred_shortterm_score_error = SoftPlusWithGradientFloorFunction.apply(out_moremiscvalue[:,1], 0.05, True) * self.shortterm_score_error_multiplier
-        scorebelief_logits = out_scorebelief_logprobs
-
-        return (
-            policy_logits,      # N, num_policy_outputs, move
-            value_logits,       # N, {win,loss,noresult}
-            td_value_logits,    # N, {long, mid, short} {win,loss,noresult}
-            pred_td_score,      # N, {long, mid, short}
-            ownership_pretanh,  # N, 1, y, x
-            pred_scoring,       # N, 1, y, x
-            futurepos_pretanh,  # N, 2, y, x
-            seki_logits,        # N, 4, y, x
-            pred_scoremean,     # N
-            pred_scorestdev,    # N
-            pred_lead,          # N
-            pred_variance_time, # N
-            pred_shortterm_value_error, # N
-            pred_shortterm_score_error, # N
-            scorebelief_logits, # N, 2 * (self.pos_len*self.pos_len + EXTRA_SCORE_DISTR_RADIUS)
-        )

@@ -49,13 +49,20 @@ PatternBonusTable::~PatternBonusTable() {
 }
 
 Hash128 PatternBonusTable::getHash(Player pla, Loc moveLoc, const Board& board) const {
+#ifdef KATAHEX
+  if(moveLoc == Board::NULL_LOC || moveLoc == Board::PASS_LOC)
+#else
   //We don't want to over-trigger this on a ko that repeats the same pattern over and over
   //So we just disallow this on ko fight
   //Also no bonuses for passing.
   if(moveLoc == Board::NULL_LOC || moveLoc == Board::PASS_LOC || board.wouldBeKoCapture(moveLoc,pla))
+#endif
     return Hash128();
 
   Hash128 hash = patternHasher.getHash(board,moveLoc,pla);
+#ifdef KATAHEX
+  hash ^= Board::ZOBRIST_BOARD_SHAPE_HASH[(int)board.shape];
+#endif
   hash ^= ZOBRIST_MOVE_LOCS[moveLoc];
   hash ^= Board::ZOBRIST_SIZE_X_HASH[board.x_size];
   hash ^= Board::ZOBRIST_SIZE_Y_HASH[board.y_size];
@@ -84,15 +91,26 @@ PatternBonusEntry PatternBonusTable::get(Player pla, Loc moveLoc, const Board& b
 }
 
 void PatternBonusTable::addBonus(Player pla, Loc moveLoc, const Board& board, double bonus, int symmetry, bool flipColors, std::set<Hash128>& hashesThisGame) {
+#ifdef KATAHEX
+  if(moveLoc == Board::NULL_LOC || moveLoc == Board::PASS_LOC)
+#else
   //We don't want to over-trigger this on a ko that repeats the same pattern over and over
   //So we just disallow this on ko fight
   //Also no bonuses for passing.
   if(moveLoc == Board::NULL_LOC || moveLoc == Board::PASS_LOC || board.wouldBeKoCapture(moveLoc,pla))
+#endif
     return;
 
   Hash128 hash = patternHasher.getHashWithSym(board,moveLoc,pla,symmetry,flipColors);
+#ifdef KATAHEX
+  hash ^= Board::ZOBRIST_BOARD_SHAPE_HASH[(int)board.shape];
+#endif
   hash ^= ZOBRIST_MOVE_LOCS[SymmetryHelpers::getSymLoc(moveLoc,board,symmetry)];
+#ifdef KATAHEX
+  if(SymmetryHelpers::isHexTranspose(symmetry)) {
+#else
   if(SymmetryHelpers::isTranspose(symmetry)) {
+#endif
     hash ^= Board::ZOBRIST_SIZE_X_HASH[board.y_size];
     hash ^= Board::ZOBRIST_SIZE_Y_HASH[board.x_size];
   }
@@ -111,10 +129,43 @@ void PatternBonusTable::addBonus(Player pla, Loc moveLoc, const Board& board, do
   subMap[hash].utilityBonus += bonus;
 }
 
+static const vector<int>& patternSymmetries(const Board& board) {
+#ifdef KATAHEX
+  // Only Hex preserves rectangular pattern windows under rotation and transposition.
+  static const vector<int> hex{0,1,SymmetryHelpers::HEX_TRANSPOSE,SymmetryHelpers::HEX_TRANSPOSE | 1};
+  static const vector<int> identity{0};
+  return board.shape == BoardShape::Hex ? hex : identity;
+#else
+  (void)board;
+  static const vector<int> all{0,1,2,3,4,5,6,7};
+  return all;
+#endif
+}
+
 void PatternBonusTable::addBonusForGameMoves(const BoardHistory& game, double bonus) {
   addBonusForGameMoves(game,bonus,C_EMPTY);
 }
 
+#ifdef KATAHEX
+void PatternBonusTable::addBonusForGameMoves(const BoardHistory& game, double bonus, Player onlyPla) {
+  std::set<Hash128> hashesThisGame;
+  Board board = game.initialBoard;
+  for(const Move& move : game.moveHistory) {
+    Player pla = move.pla;
+    Loc loc = move.loc;
+    if(!board.isLegal(loc,pla))
+      break;
+    if(onlyPla == C_EMPTY || onlyPla == pla) {
+      for(int flipColors = 0; flipColors < 2; flipColors++) {
+        for(int symmetry : patternSymmetries(board)) {
+          addBonus(pla, loc, board, bonus, symmetry, (bool)flipColors, hashesThisGame);
+        }
+      }
+    }
+    board.playMoveAssumeLegal(loc,pla);
+  }
+}
+#else
 void PatternBonusTable::addBonusForGameMoves(const BoardHistory& game, double bonus, Player onlyPla) {
   std::set<Hash128> hashesThisGame;
   Board board = game.initialBoard;
@@ -139,6 +190,7 @@ void PatternBonusTable::addBonusForGameMoves(const BoardHistory& game, double bo
     }
   }
 }
+#endif
 
 void PatternBonusTable::avoidRepeatedSgfMoves(
   const vector<string>& sgfsDirsOrFiles,
@@ -148,7 +200,12 @@ void PatternBonusTable::avoidRepeatedSgfMoves(
   size_t maxFiles,
   const vector<string>& allowedPlayerNames,
   Logger& logger,
+#ifdef KATAHEX
+  const string& logSource,
+  BoardShape defaultShape
+#else
   const string& logSource
+#endif
 ) {
   vector<string> sgfFiles;
   FileHelpers::collectSgfsFromDirsOrFiles(sgfsDirsOrFiles,sgfFiles);
@@ -174,7 +231,6 @@ void PatternBonusTable::avoidRepeatedSgfMoves(
     std::function<void(Sgf::PositionSample&, const BoardHistory&, const string&)> posHandler = [&](
       const Sgf::PositionSample& posSample, const BoardHistory& hist, const string& comments
     ) {
-      (void)posSample;
       if(comments.size() > 0 && comments.find("%SKIP%") != string::npos)
         return;
       if(hist.moveHistory.size() <= 0)
@@ -188,31 +244,44 @@ void PatternBonusTable::avoidRepeatedSgfMoves(
       if(movePla == P_WHITE && !whiteOkay)
         return;
 
+#ifdef KATAHEX
+      // Replay the short sample up to (but excluding) the move being matched.
+      Board parent = posSample.board;
+      if(posSample.moves.empty())
+        parent.undoMoveAssumeLegal(moveLoc);
+      for(size_t i = 0; i + 1 < posSample.moves.size(); i++)
+        parent.playMoveAssumeLegal(posSample.moves[i].loc,posSample.moves[i].pla);
+#else
+      (void)posSample;
+      const Board& parent = hist.getRecentBoard(1);
+#endif
       for(int flipColorsInt = 0; flipColorsInt < 2; flipColorsInt++) {
-        for(int symmetry = 0; symmetry < 8; symmetry++) {
-          //getRecentBoard(1) - the convention is to pattern match on the board BEFORE the move is played.
-          //This is also more pricipled than convening on the board after since with different captures, moves
-          //may have different effects even while leading to the same position.
+        for(int symmetry : patternSymmetries(parent)) {
           bool flipColors = (bool)flipColorsInt;
           Player symPla = flipColors ? getOpp(movePla) : movePla;
           double bonus = symPla == P_WHITE ? -penalty*factor : penalty*factor;
-          addBonus(movePla, moveLoc, hist.getRecentBoard(1), bonus, symmetry, flipColors, hashesThisGame);
+          addBonus(movePla, moveLoc, parent, bonus, symmetry, flipColors, hashesThisGame);
         }
       }
     };
 
     bool hashComments = true;
     bool hashParent = true;
-    bool flipIfPassOrWFirst = false;
     bool allowGameOver = false;
     std::set<Hash128> uniqueHashes;
+#ifdef KATAHEX
+    sgf->iterAllUniquePositions(uniqueHashes, hashComments, hashParent, allowGameOver, posHandler, defaultShape);
+#else
+    bool flipIfPassOrWFirst = false;
     sgf->iterAllUniquePositions(uniqueHashes, hashComments, hashParent, flipIfPassOrWFirst, allowGameOver, NULL, posHandler);
+#endif
     logger.write("Added " + Global::uint64ToString(hashesThisGame.size()) + " shapes to penalize repeats for " + logSource + " from " + fileName);
 
     factor *= decayOlderFilesLambda;
   }
 }
 
+#ifndef KATAHEX
 
 void PatternBonusTable::avoidRepeatedPosMovesAndDeleteExcessFiles(
   const vector<string>& posesDirsToLoadAndPrune,
@@ -291,3 +360,4 @@ void PatternBonusTable::avoidRepeatedPosMovesAndDeleteExcessFiles(
   logger.write("numPosesInvalid = " + Global::uint64ToString(numPosesInvalid));
   logger.write("numPosLoadErrors = " + Global::uint64ToString(numPosLoadErrors));
 }
+#endif
